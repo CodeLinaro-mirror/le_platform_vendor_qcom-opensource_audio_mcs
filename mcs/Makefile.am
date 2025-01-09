@@ -26,7 +26,7 @@ libaudiomcs_la_SOURCES = $(mcs_sources)
 
 libaudiomcs_la_LIBADD = -lpal -lar_osal $(GLIB_LIBS)
 
-libaudiomcs_la_CFLAGS = $(AM_CFLAGS) $(GLIB_CFLAGS) -Dstrlcpy=g_strlcpy -Dstrlcat=g_strlcat -include glib.h
+libaudiomcs_la_CFLAGS = $(AM_CFLAGS) $(GLIB_CFLAGS) -include glib.h
 libaudiomcs_la_CFLAGS += -DACDB_PATH="/vendor/etc/acdbdata/MTP" -DACDB_DELTA_FILE_PATH="/data/vendor/audio/acdbdata/delta"
 libaudiomcs_la_LDFLAGS = -shared -avoid-version -ltinyalsa
 else
@@ -34,7 +34,7 @@ lib_LTLIBRARIES = libmcs.la
 mcs_sources = ${top_srcdir}/src/mcs.c
 libmcs_la_SOURCES = $(mcs_sources)
 libmcs_la_LIBADD = -laudioroute -lar_osal $(GLIB_LIBS)
-libmcs_la_CFLAGS = $(AM_CFLAGS) $(GLIB_CFLAGS) -Dstrlcpy=g_strlcpy -Dstrlcat=g_strlcat -include glib.h
+libmcs_la_CFLAGS = $(AM_CFLAGS) $(GLIB_CFLAGS) -include glib.h
 libmcs_la_CFLAGS += -DACDB_PATH="/etc/acdbdata/IDP" -DACDB_DELTA_FILE_PATH="/etc/acdbdata/delta"
 libmcs_la_LDFLAGS = -shared -avoid-version -ltinyalsa
 endif
