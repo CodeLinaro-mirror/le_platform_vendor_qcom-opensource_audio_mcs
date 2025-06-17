@@ -1524,7 +1524,7 @@ int32_t process_record_request(uint8_t cmd,
             }
 
             if (set_metadata(mcs_info->mixer, ctxt->device, PCM_RECORD,
-                                                 STREAM_PCM, NULL, param)) {
+                                                 STREAM_PCM, NULL, (mcs_play_t *)param)) {
                 AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
                 return AR_EFAILED;
             }
@@ -1653,12 +1653,12 @@ int32_t mcs_init(void)
         snd_card = 0;
         while (snd_card < MAX_SND_CARD) {
             tmp_mixer = NULL;
-            tmp_mixer = mixer_open(snd_card);
+            tmp_mixer = (struct audio_mixer *)mixer_open(snd_card);
             if (tmp_mixer) {
-                snd_card_name = strdup(mixer_get_name(tmp_mixer));
+                snd_card_name = strdup(mixer_get_name((struct mixer *)tmp_mixer));
                 if (!snd_card_name) {
                     AR_LOG_ERR(LOG_TAG, "failed to allocate memory for snd_card_name");
-                    mixer_close(tmp_mixer);
+                    mixer_close((struct mixer *)tmp_mixer);
                     ret = -EINVAL;
                     goto err_mcs;
                 }
@@ -1689,7 +1689,7 @@ int32_t mcs_init(void)
                         free(snd_card_name);
                         snd_card_name = NULL;
                     }
-                    mixer_close(tmp_mixer);
+                    mixer_close((struct mixer *)tmp_mixer);
                 }
             }
             snd_card++;
@@ -1853,7 +1853,7 @@ err_snd_name:
         snd_card_name = NULL;
     }
     if (audio_mixer) {
-        mixer_close(audio_mixer);
+        mixer_close((struct mixer *)audio_mixer);
         audio_mixer = NULL;
     }
 err_mcs:
@@ -1877,7 +1877,7 @@ int32_t ats_mcs_deinit(void)
     mixer_close(mcs_info->mixer);
 
     if (audio_mixer)
-        mixer_close(audio_mixer);
+        mixer_close((struct mixer *)audio_mixer);
 
     if (mcs_info->rec_ctxt) {
         free(mcs_info->rec_ctxt);
