@@ -26,12 +26,11 @@
  * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
- *
- * Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
- 
+
 #define LOG_TAG "MCS"
 
 #include <tinyalsa/asoundlib.h>
@@ -74,14 +73,7 @@
 #define AUDIO_INTERFACE_RX "CODEC_DMA-LPAIF_WSA-RX-0"
 #define AUDIO_INTERFACE_TX "CODEC_DMA-LPAIF_RXTX-TX-3"
 #define PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT 0x08001024
-
-#if defined (LINUX_ENABLED)
-    #define MIXER_XML_BASE_STRING_NAME "mixer_paths_wsa"
-#elif defined (FEATURE_IPQ_OPENWRT)
-    #define MIXER_XML_BASE_STRING_NAME "mixer_paths"
-#else
-    #define MIXER_XML_BASE_STRING_NAME "mixer_paths"
-#endif
+#define MIXER_XML_BASE_STRING_NAME "mixer_paths"
 
 #define ID_RIFF 0x46464952
 #define ID_WAVE 0x45564157
@@ -1647,6 +1639,12 @@ int32_t mcs_init(void)
     int snd_card;
     struct audio_mixer* tmp_mixer = NULL;
 
+    bool enable_mcs = property_get_bool("persist.vendor.audio.enablemcs", false);
+    if (!enable_mcs) {
+        AR_LOG_INFO(LOG_TAG, "mcs disabled");
+        return AR_EFAILED;
+    }
+
     do {
         /* Look for only default codec sound card */
         /* Ignore USB sound card if detected */
@@ -1679,7 +1677,8 @@ int32_t mcs_init(void)
                     strstr(snd_card_name, "monaco") ||
                     strstr(snd_card_name, "canoe") ||
                     strstr(snd_card_name, "vienna") ||
-                    strstr(snd_card_name, "sun")) {
+                    strstr(snd_card_name, "sun") ||
+                    strstr(snd_card_name, "kera")) {
                     AR_LOG_VERBOSE(LOG_TAG, "Found Codec sound card");
                     snd_card_found = true;
                     audio_mixer = tmp_mixer;
