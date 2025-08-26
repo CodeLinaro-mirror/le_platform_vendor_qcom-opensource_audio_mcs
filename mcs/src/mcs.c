@@ -26,9 +26,8 @@
  * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
- *
- * Copyright (c) 2024-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
  
@@ -1517,7 +1516,7 @@ static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t
 {
     char *stream = "PCM";
     char *control = "metadata";
-    char *mixer_str;
+    char *mixer_str = NULL;
     struct mixer_ctl *ctl;
     uint8_t *metadata = NULL;
     struct agm_key_value *gkv = NULL, *ckv = NULL;
@@ -3100,7 +3099,7 @@ int32_t mcs_init(void)
                     strstr(snd_card_name, "monaco") ||
                     strstr(snd_card_name, "canoe") ||
                     strstr(snd_card_name, "alor") ||
-                    strstr(snd_card_name, "sun")) {
+                    strstr(snd_card_name, "sun-")) {
                     AR_LOG_VERBOSE(LOG_TAG, "Found Codec sound card");
                     snd_card_found = true;
                     audio_mixer = tmp_mixer;
