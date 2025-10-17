@@ -71,8 +71,8 @@
 #define XML_FILE_DELIMITER "_"
 #define XML_FILE_EXT ".xml"
 #define XML_PATH_MAX_LENGTH 100
-#define AUDIO_INTERFACE_RX "CODEC_DMA-LPAIF_WSA-RX-0"
-#define AUDIO_INTERFACE_TX "CODEC_DMA-LPAIF_RXTX-TX-3"
+#define AUDIO_INTERFACE_RX "QAIF-QAIF_AUD-RX-1"
+#define AUDIO_INTERFACE_TX "CODEC_DMA-QAIF-TX-10"
 #define PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT 0x08001024
 
 #if defined (LINUX_ENABLED)
@@ -583,12 +583,12 @@ static int mcs_get_intf_name(uint32_t key_value, char *intf_name)
         strlcpy(intf_name, AUDIO_INTERFACE_TX, strlen(AUDIO_INTERFACE_TX) + 1);
         return 0;
     } else if (key_value == VI_TX) {
-        strlcpy(intf_name, "CODEC_DMA-LPAIF_WSA-TX-0",
-                        strlen("CODEC_DMA-LPAIF_WSA-TX-0") + 1);
+        strlcpy(intf_name, "QAIF-QAIF_AUD-TX-1",
+                        strlen("QAIF-QAIF_AUD-TX-1") + 1);
         return 0;
     } else if (key_value == HEADPHONES) {
-        strlcpy(intf_name, "CODEC_DMA-LPAIF_RXTX-RX-0",
-                        strlen("CODEC_DMA-LPAIF_RXTX-RX-0") + 1);
+        strlcpy(intf_name, "CODEC_DMA-QAIF-RX-7",
+                        strlen("CODEC_DMA-QAIF-RX-7") + 1);
         return 0;
     } else if (key_value == SPEAKER_MIC) {
         strlcpy(intf_name, AUDIO_INTERFACE_TX, strlen(AUDIO_INTERFACE_TX) + 1);
