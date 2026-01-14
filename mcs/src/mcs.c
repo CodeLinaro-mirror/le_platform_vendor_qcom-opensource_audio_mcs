@@ -60,6 +60,7 @@
 #define MAX_SND_CARD 10
 #define MAX_RETRY_CNT 20
 #define SND_CARD_VIRTUAL 100
+#define SND_CARD_VIRTUAL_NATIVE 101
 #define MIXER_FILE_DELIMITER "_"
 #define MIXER_FILE_EXT ".xml"
 #define MIXER_PATH_MAX_LENGTH 100
@@ -239,6 +240,7 @@ mcs_record_2_t *mcs_record_2_ptr;
 struct audio_mixer *audio_mixer = NULL;
 char adev_info_xml_file[XML_PATH_MAX_LENGTH] = {0};
 ar_osal_mutex_t general_lock;
+static bool is_native_snd_card = true;
 
 /*To get different Frontend IDs for multiple session*/
 uint32_t PCM_PlAYBACK_FE[3] = {100, 102, 110};
@@ -610,7 +612,7 @@ static int32_t mcs_record_prepare(struct mcs_rec_ctxt* ctxt)
     unsigned int period_size = 1024;
     unsigned int period_count = 4;
     int bits = 0;
-    int card = SND_CARD_VIRTUAL;
+    int card = is_native_snd_card ? SND_CARD_VIRTUAL_NATIVE : SND_CARD_VIRTUAL;
 
     memset(&config, 0, sizeof(config));
     if (ctxt == NULL) {
@@ -701,7 +703,7 @@ static int32_t mcs_play_prepare(struct mcs_play_ctxt* ctxt)
     unsigned int period_size = 1024;
     unsigned int period_count = 4;
     unsigned int bits = 0;
-    unsigned int card = SND_CARD_VIRTUAL;
+    unsigned int card = is_native_snd_card ? SND_CARD_VIRTUAL_NATIVE : SND_CARD_VIRTUAL;
 
     memset(&config, 0, sizeof(config));
     if (ctxt == NULL) {
@@ -777,7 +779,7 @@ static int32_t mcs_record_2_prepare(struct mcs_rec_2_ctxt* ctxt, int32_t handle_
     unsigned int period_size = 1024;
     unsigned int period_count = 4;
     int bits = 0;
-    int card = SND_CARD_VIRTUAL;
+    int card = is_native_snd_card ? SND_CARD_VIRTUAL_NATIVE : SND_CARD_VIRTUAL;
 
     memset(&config, 0, sizeof(config));
     if (ctxt == NULL) {
@@ -871,7 +873,7 @@ static int32_t mcs_play_2_prepare(mcs_play_2_ctxt* ctxt, int32_t handle_index)
     unsigned int period_size = 1024;
     unsigned int period_count = 4;
     unsigned int bits = 0;
-    unsigned int card = SND_CARD_VIRTUAL;
+    unsigned int card = is_native_snd_card ? SND_CARD_VIRTUAL_NATIVE : SND_CARD_VIRTUAL;
 
     memset(&config, 0, sizeof(config));
     if (ctxt == NULL) {
@@ -3155,11 +3157,17 @@ int32_t mcs_init(void)
     }
     mcs_info->rec_ctxt->cur_state = MCS_STATE_IDLE;
 
-    mcs_info->mixer = mixer_open(SND_CARD_VIRTUAL);
+    mcs_info->mixer = mixer_open(SND_CARD_VIRTUAL_NATIVE);
     if (!(mcs_info->mixer)) {
-        AR_LOG_INFO(LOG_TAG, "Failed to open mixer\n");
-        ret = -EINVAL;
-        goto err_ret;
+        AR_LOG_INFO(LOG_TAG, "Failed to open mixer for native card:%d", SND_CARD_VIRTUAL_NATIVE);
+        AR_LOG_INFO(LOG_TAG, "retry to open card:%d", SND_CARD_VIRTUAL);
+        mcs_info->mixer = mixer_open(SND_CARD_VIRTUAL);
+        if (!(mcs_info->mixer)) {
+            AR_LOG_ERR(LOG_TAG, "Failed to open mixer for card:%d", SND_CARD_VIRTUAL);
+            ret = -EINVAL;
+            goto err_ret;
+        }
+        is_native_snd_card = false;
     }
 
     if (snd_card_name) {
