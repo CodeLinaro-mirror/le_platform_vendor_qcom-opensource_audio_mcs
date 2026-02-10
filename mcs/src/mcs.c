@@ -1218,258 +1218,6 @@ static int connect_audio_intf_to_stream(struct mixer *mixer, unsigned int device
     free(mixer_str);
     return ret;
 }
-int32_t process_playback_request(uint8_t cmd,
-                                struct mcs_play_ctxt* ctxt,
-                                mcs_play_t *param)
-{
-    AR_LOG_INFO(LOG_TAG, "enter cmd = %x", cmd);
-    int ret = 0;
-    int no_of_devices = 0;
-    int i = 0;
-    int j = 0;
-    int no_of_kv_pairs = 0;
-    unsigned int sample_rate = 44100;
-    unsigned int channels = 1;
-    unsigned int bit_width = 16;
-    uint8_t ch_mask = 0;
-    int device_id = 0;
-
-    if (ctxt == NULL) {
-        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
-        return AR_EBADPARAM;
-    }
-
-    switch(cmd) {
-        case MCS_START:
-            AR_LOG_INFO(LOG_TAG, "MCS Playback start\n");
-            if (param == NULL || param->graph_key_vector.kvp == NULL ) {
-                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
-                return AR_EBADPARAM;
-            }
-            if (ctxt->cur_state == MCS_STATE_IDLE) {
-                memcpy(&ctxt->cur_param, param, sizeof(ctxt->cur_param));
-                no_of_kv_pairs = param->graph_key_vector.num_kvps;
-                for (i = 0; i < no_of_kv_pairs; i++) {
-                    if (param->graph_key_vector.kvp[i].key == STREAMRX) {
-                        sample_rate = param->device_properties.sample_rate;
-                        bit_width = param->device_properties.bit_width;
-                        channels = param->device_properties.num_channels;
-                    }
-                    else if (param->graph_key_vector.kvp[i].key == DEVICERX) {
-                        no_of_devices++;
-                        ctxt->device = mcs_get_device_id(param->graph_key_vector.kvp[i].key);
-                        if (ctxt->device < 0) {
-                            AR_LOG_ERR(LOG_TAG, "error in getting device_id");
-                            return ctxt->device;
-                        }
-                        ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
-                                                              ctxt->intf_name);
-                        if (ret) {
-                            AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
-                            return ret;
-                        }
-                        ret = mcs_get_snd_device_name(param->graph_key_vector.kvp[i].value,
-                                                       ctxt->snd_device_name, channels, ch_mask);
-                        if (ret) {
-                            AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
-                            return ret;
-                        }
-                        device_id = param->graph_key_vector.kvp[i].value;
-                    }
-                }
-            }
-            else {
-                AR_LOG_ERR(LOG_TAG, " current state is not proper");
-                ret = -EINVAL;
-                return ret;
-            }
-            AR_LOG_INFO(LOG_TAG, "no of devices %d %pK", no_of_devices, ctxt);
-
-           /* set device/audio_intf media config mixer control */
-            if (set_device_media_config(mcs_info->mixer, channels, sample_rate,
-                                                bit_width, ctxt->intf_name)) {
-                AR_LOG_INFO(LOG_TAG, "Failed to set device media config\n");
-                return AR_EFAILED;
-            }
-          /* set audio interface metadata mixer control */
-            if (set_metadata(mcs_info->mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
-                                                  STREAM_PCM, NULL, param, MCS_CMD_PLAY)) {
-                AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
-                return AR_EFAILED;
-            }
-
-            if (connect_audio_intf_to_stream(mcs_info->mixer, ctxt->device,
-                                        ctxt->intf_name, STREAM_PCM, true)) {
-                AR_LOG_ERR(LOG_TAG, "Failed to connect pcm to audio interface\n");
-                return AR_EFAILED;
-            }
-
-            ret = mcs_play_prepare(ctxt);
-            if (ret == 0) {
-                ctxt->cur_state = MCS_STATE_RUNNING;
-                ret = ar_osal_thread_create(&mcs_info->pb_ctxt->tid,
-                                  &mcs_info->pb_ctxt->tattr, mcs_play_sample,
-                                                               (void *)ctxt);
-                if (ret != 0) {
-                    ctxt->cur_state = MCS_STATE_IDLE;
-                    AR_LOG_ERR(LOG_TAG, "MCS Playback start thread failed\n");
-                }
-            }
-            else {
-                AR_LOG_ERR(LOG_TAG, "MCS Playback start failed\n");
-            }
-            break;
-        case MCS_STOP:
-            AR_LOG_INFO(LOG_TAG, "MCS Playback stop\n");
-            if (ctxt->cur_state != MCS_STATE_IDLE) {
-                AR_LOG_INFO(LOG_TAG, "%s:%d mcs_stop called", __func__, __LINE__);
-                ctxt->cur_state = MCS_STATE_STOPPING;
-                ret = ar_osal_thread_join_destroy(mcs_info->pb_ctxt->tid);
-                ret = mcs_play_close(ctxt);
-                ctxt->cur_state = MCS_STATE_IDLE;
-                AR_LOG_INFO(LOG_TAG, "%s:%d Play stopped", __func__, __LINE__);
-            }
-            break;
-        default:
-            AR_LOG_ERR(LOG_TAG, "cmd not found  %x ", cmd);
-            ret = AR_EFAILED;
-            break;
-    }
-    AR_LOG_VERBOSE(LOG_TAG, "exit");
-    return ret;
-}
-
-int32_t process_playback_2_request(uint8_t cmd,
-                                   mcs_play_2_ctxt* ctxt,
-                                   mcs_play_2_t* param, int32_t handle_index, int32_t rx_dev_counter)
-{
-    AR_LOG_INFO(LOG_TAG, "Enter cmd = %x", cmd);
-
-    int ret = 0;
-    int no_of_devices = 0;
-    int i = 0;
-    int no_of_kv_pairs = 0;
-    unsigned int sample_rate = 44100;
-    unsigned int channels = 1;
-    unsigned int bit_width = 16;
-    uint8_t ch_mask = 0;
-    int device_id = 0;
-
-    if (ctxt == NULL) {
-        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
-        return AR_EBADPARAM;
-    }
-
-    switch(cmd) {
-        case MCS_START:
-            AR_LOG_INFO(LOG_TAG, "MCS Playback 2 start\n");
-            if (param == NULL || param->graph_key_vector.kvp == NULL
-                || param->cal_key_vector.kvp == NULL) {
-                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
-                return AR_EBADPARAM;
-            }
-            if (ctxt->cur_state == MCS_STATE_IDLE) {
-                memcpy(&ctxt->cur_param, param, sizeof(ctxt->cur_param));
-                no_of_kv_pairs = param->graph_key_vector.num_kvps;
-
-                for (i = 0; i < no_of_kv_pairs; i++) {
-                    if (param->graph_key_vector.kvp[i].key == STREAMRX) {
-                        sample_rate = param->device_properties.sample_rate;
-                        bit_width = param->device_properties.bit_width;
-                        channels = param->device_properties.num_channels;
-                    }
-                    else if (param->graph_key_vector.kvp[i].key == DEVICERX) {
-                        no_of_devices++;
-                        ctxt->device = mcs_get_2_device_id(param->graph_key_vector.kvp[i].key, rx_dev_counter);
-
-                        if (ctxt->device < 0) {
-                            AR_LOG_ERR(LOG_TAG, "error in getting device_id");
-                            return ctxt->device;
-                        }
-                        ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
-                                                              ctxt->intf_name);
-                        if (ret) {
-                            AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
-                            return ret;
-                        }
-                        ret = mcs_get_snd_device_name(param->graph_key_vector.kvp[i].value,
-                                                       ctxt->snd_device_name, channels, ch_mask);
-                        if (ret) {
-                            AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
-                            return ret;
-                        }
-                        device_id = param->graph_key_vector.kvp[i].value;
-                    }
-                }
-            }
-            else {
-                AR_LOG_ERR(LOG_TAG, " current state is not proper");
-                ret = -EINVAL;
-                return ret;
-            }
-            AR_LOG_INFO(LOG_TAG, "no of devices %d %pK", no_of_devices, ctxt);
-
-           /* set device/audio_intf media config mixer control */
-            if (set_device_media_config(mcs_info_2[handle_index].mixer, channels, sample_rate,
-                                                bit_width, ctxt->intf_name)) {
-                AR_LOG_INFO(LOG_TAG, "Failed to set device media config\n");
-                return AR_EFAILED;
-            }
-            /* set audio interface metadata mixer control */
-            if (set_metadata(mcs_info_2[handle_index].mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
-                                                  STREAM_PCM, NULL, param, MCS_CMD_PLAY_2)) {
-                AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
-                return AR_EFAILED;
-            }
-
-            /*set custom param_payload*/
-            if (param->tag_data) {
-                if (set_tagdata(ctxt->device, param->tag_data, param->tag_data_size, handle_index)) {
-                    AR_LOG_ERR(LOG_TAG, "Failed to set tagdata\n");
-                }
-            }
-
-            if (connect_audio_intf_to_stream(mcs_info_2[handle_index].mixer, ctxt->device,
-                                        ctxt->intf_name, STREAM_PCM, true)) {
-                AR_LOG_ERR(LOG_TAG, "Failed to connect pcm to audio interface\n");
-                return AR_EFAILED;
-            }
-
-            ret = mcs_play_2_prepare (ctxt, handle_index);
-
-            if (ret == 0) {
-                ctxt->cur_state = MCS_STATE_RUNNING;
-                ret = ar_osal_thread_create(&mcs_info_2[handle_index].pb_ctxt->tid,
-                                  &mcs_info_2[handle_index].pb_ctxt->tattr, mcs_play_2_sample,
-                                                               (void *)ctxt);
-                if (ret != 0) {
-                    ctxt->cur_state = MCS_STATE_IDLE;
-                    AR_LOG_ERR(LOG_TAG, "MCS Playback 2 start thread failed\n");
-                }
-            }
-            else {
-                AR_LOG_ERR(LOG_TAG, "MCS Playback 2 start failed\n");
-            }
-            break;
-        case MCS_STOP:
-            AR_LOG_INFO(LOG_TAG, "MCS Playback 2 stop\n");
-            if (ctxt->cur_state != MCS_STATE_IDLE) {
-                AR_LOG_INFO(LOG_TAG, "%s:%d mcs_stop called", __func__, __LINE__);
-                ctxt->cur_state = MCS_STATE_STOPPING;
-                ret = ar_osal_thread_join_destroy(mcs_info_2[handle_index].pb_ctxt->tid);
-                ret = mcs_play_2_close(ctxt, handle_index);
-                ctxt->cur_state = MCS_STATE_IDLE;
-                AR_LOG_INFO(LOG_TAG, "%s:%d Play 2 stopped", __func__, __LINE__);
-            }
-            break;
-        default:
-            AR_LOG_ERR(LOG_TAG, "cmd not found  %x ", cmd);
-            ret = AR_EFAILED;
-            break;
-    }
-    AR_LOG_INFO(LOG_TAG, "exit");
-    return ret;
-}
 
 static int set_device_media_config(struct mixer *mixer, unsigned int channels,
                  unsigned int rate, unsigned int bits, char *intf_name)
@@ -2321,6 +2069,265 @@ int configure_mfc(struct mixer *mixer, int device, char *intf_name, int tag,
 
 }
 
+int32_t process_playback_request(uint8_t cmd,
+                                struct mcs_play_ctxt* ctxt,
+                                mcs_play_t *param)
+{
+    AR_LOG_INFO(LOG_TAG, "enter cmd = %x", cmd);
+    int ret = 0;
+    int no_of_devices = 0;
+    int i = 0;
+    int j = 0;
+    int no_of_kv_pairs = 0;
+    unsigned int sample_rate = 44100;
+    unsigned int channels = 1;
+    unsigned int bit_width = 16;
+    uint8_t ch_mask = 0;
+    int device_id = 0;
+
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+        return AR_EBADPARAM;
+    }
+
+    switch(cmd) {
+        case MCS_START:
+            AR_LOG_INFO(LOG_TAG, "MCS Playback start\n");
+            if (param == NULL || param->graph_key_vector.kvp == NULL ) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                return AR_EBADPARAM;
+            }
+            if (ctxt->cur_state == MCS_STATE_IDLE) {
+                memcpy(&ctxt->cur_param, param, sizeof(ctxt->cur_param));
+                no_of_kv_pairs = param->graph_key_vector.num_kvps;
+                for (i = 0; i < no_of_kv_pairs; i++) {
+                    if (param->graph_key_vector.kvp[i].key == STREAMRX) {
+                        sample_rate = param->device_properties.sample_rate;
+                        bit_width = param->device_properties.bit_width;
+                        channels = param->device_properties.num_channels;
+                    }
+                    else if (param->graph_key_vector.kvp[i].key == DEVICERX) {
+                        no_of_devices++;
+                        ctxt->device = mcs_get_device_id(param->graph_key_vector.kvp[i].key);
+                        if (ctxt->device < 0) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting device_id");
+                            return ctxt->device;
+                        }
+                        ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
+                                                              ctxt->intf_name);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
+                            return ret;
+                        }
+                        ret = mcs_get_snd_device_name(param->graph_key_vector.kvp[i].value,
+                                                       ctxt->snd_device_name, channels, ch_mask);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
+                            return ret;
+                        }
+                        device_id = param->graph_key_vector.kvp[i].value;
+                    }
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, " current state is not proper");
+                ret = -EINVAL;
+                return ret;
+            }
+            AR_LOG_INFO(LOG_TAG, "no of devices %d %pK", no_of_devices, ctxt);
+
+           /* set device/audio_intf media config mixer control */
+            if (set_device_media_config(mcs_info->mixer, channels, sample_rate,
+                                                bit_width, ctxt->intf_name)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set device media config\n");
+                return AR_EFAILED;
+            }
+          /* set audio interface metadata mixer control */
+            if (set_metadata(mcs_info->mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
+                                                  STREAM_PCM, NULL, param, MCS_CMD_PLAY)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
+                return AR_EFAILED;
+            }
+            if (configure_mfc(mcs_info->mixer, ctxt->device, ctxt->intf_name, PER_STREAM_PER_DEVICE_MFC,
+                                    STREAM_PCM, sample_rate,
+                                    channels, bit_width)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to configure Device mfc\n");
+            }
+            if (connect_audio_intf_to_stream(mcs_info->mixer, ctxt->device,
+                                        ctxt->intf_name, STREAM_PCM, true)) {
+                AR_LOG_ERR(LOG_TAG, "Failed to connect pcm to audio interface\n");
+                return AR_EFAILED;
+            }
+
+            ret = mcs_play_prepare(ctxt);
+            if (ret == 0) {
+                ctxt->cur_state = MCS_STATE_RUNNING;
+                ret = ar_osal_thread_create(&mcs_info->pb_ctxt->tid,
+                                  &mcs_info->pb_ctxt->tattr, mcs_play_sample,
+                                                               (void *)ctxt);
+                if (ret != 0) {
+                    ctxt->cur_state = MCS_STATE_IDLE;
+                    AR_LOG_ERR(LOG_TAG, "MCS Playback start thread failed\n");
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, "MCS Playback start failed\n");
+            }
+            break;
+        case MCS_STOP:
+            AR_LOG_INFO(LOG_TAG, "MCS Playback stop\n");
+            if (ctxt->cur_state != MCS_STATE_IDLE) {
+                AR_LOG_INFO(LOG_TAG, "%s:%d mcs_stop called", __func__, __LINE__);
+                ctxt->cur_state = MCS_STATE_STOPPING;
+                ret = ar_osal_thread_join_destroy(mcs_info->pb_ctxt->tid);
+                ret = mcs_play_close(ctxt);
+                ctxt->cur_state = MCS_STATE_IDLE;
+                AR_LOG_INFO(LOG_TAG, "%s:%d Play stopped", __func__, __LINE__);
+            }
+            break;
+        default:
+            AR_LOG_ERR(LOG_TAG, "cmd not found  %x ", cmd);
+            ret = AR_EFAILED;
+            break;
+    }
+    AR_LOG_VERBOSE(LOG_TAG, "exit");
+    return ret;
+}
+
+int32_t process_playback_2_request(uint8_t cmd,
+                                   mcs_play_2_ctxt* ctxt,
+                                   mcs_play_2_t* param, int32_t handle_index, int32_t rx_dev_counter)
+{
+    AR_LOG_INFO(LOG_TAG, "Enter cmd = %x", cmd);
+
+    int ret = 0;
+    int no_of_devices = 0;
+    int i = 0;
+    int no_of_kv_pairs = 0;
+    unsigned int sample_rate = 44100;
+    unsigned int channels = 1;
+    unsigned int bit_width = 16;
+    uint8_t ch_mask = 0;
+    int device_id = 0;
+
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+        return AR_EBADPARAM;
+    }
+
+    switch(cmd) {
+        case MCS_START:
+            AR_LOG_INFO(LOG_TAG, "MCS Playback 2 start\n");
+            if (param == NULL || param->graph_key_vector.kvp == NULL
+                || param->cal_key_vector.kvp == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                return AR_EBADPARAM;
+            }
+            if (ctxt->cur_state == MCS_STATE_IDLE) {
+                memcpy(&ctxt->cur_param, param, sizeof(ctxt->cur_param));
+                no_of_kv_pairs = param->graph_key_vector.num_kvps;
+
+                for (i = 0; i < no_of_kv_pairs; i++) {
+                    if (param->graph_key_vector.kvp[i].key == STREAMRX) {
+                        sample_rate = param->device_properties.sample_rate;
+                        bit_width = param->device_properties.bit_width;
+                        channels = param->device_properties.num_channels;
+                    }
+                    else if (param->graph_key_vector.kvp[i].key == DEVICERX) {
+                        no_of_devices++;
+                        ctxt->device = mcs_get_2_device_id(param->graph_key_vector.kvp[i].key, rx_dev_counter);
+
+                        if (ctxt->device < 0) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting device_id");
+                            return ctxt->device;
+                        }
+                        ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
+                                                              ctxt->intf_name);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
+                            return ret;
+                        }
+                        ret = mcs_get_snd_device_name(param->graph_key_vector.kvp[i].value,
+                                                       ctxt->snd_device_name, channels, ch_mask);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
+                            return ret;
+                        }
+                        device_id = param->graph_key_vector.kvp[i].value;
+                    }
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, " current state is not proper");
+                ret = -EINVAL;
+                return ret;
+            }
+
+           /* set device/audio_intf media config mixer control */
+            if (set_device_media_config(mcs_info_2[handle_index].mixer, channels, sample_rate,
+                                                bit_width, ctxt->intf_name)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set device media config\n");
+                return AR_EFAILED;
+            }
+            /* set audio interface metadata mixer control */
+            if (set_metadata(mcs_info_2[handle_index].mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
+                                                  STREAM_PCM, NULL, param, MCS_CMD_PLAY_2)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
+                return AR_EFAILED;
+            }
+            if (configure_mfc(mcs_info->mixer, ctxt->device, ctxt->intf_name, PER_STREAM_PER_DEVICE_MFC,
+                                    STREAM_PCM, sample_rate,
+                                    channels, bit_width)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to configure Device mfc 2\n");
+            }
+            /*set custom param_payload*/
+            if (param->tag_data) {
+                if (set_tagdata(ctxt->device, param->tag_data, param->tag_data_size, handle_index)) {
+                    AR_LOG_ERR(LOG_TAG, "Failed to set tagdata\n");
+                }
+            }
+
+            if (connect_audio_intf_to_stream(mcs_info_2[handle_index].mixer, ctxt->device,
+                                        ctxt->intf_name, STREAM_PCM, true)) {
+                AR_LOG_ERR(LOG_TAG, "Failed to connect pcm to audio interface\n");
+                return AR_EFAILED;
+            }
+
+            ret = mcs_play_2_prepare (ctxt, handle_index);
+
+            if (ret == 0) {
+                ctxt->cur_state = MCS_STATE_RUNNING;
+                ret = ar_osal_thread_create(&mcs_info_2[handle_index].pb_ctxt->tid,
+                                  &mcs_info_2[handle_index].pb_ctxt->tattr, mcs_play_2_sample,
+                                                               (void *)ctxt);
+                if (ret != 0) {
+                    ctxt->cur_state = MCS_STATE_IDLE;
+                    AR_LOG_ERR(LOG_TAG, "MCS Playback 2 start thread failed\n");
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, "MCS Playback 2 start failed\n");
+            }
+            break;
+        case MCS_STOP:
+            AR_LOG_INFO(LOG_TAG, "MCS Playback 2 stop\n");
+            if (ctxt->cur_state != MCS_STATE_IDLE) {
+                AR_LOG_INFO(LOG_TAG, "%s:%d mcs_stop called", __func__, __LINE__);
+                ctxt->cur_state = MCS_STATE_STOPPING;
+                ret = ar_osal_thread_join_destroy(mcs_info_2[handle_index].pb_ctxt->tid);
+                ret = mcs_play_2_close(ctxt, handle_index);
+                ctxt->cur_state = MCS_STATE_IDLE;
+                AR_LOG_INFO(LOG_TAG, "%s:%d Play 2 stopped", __func__, __LINE__);
+            }
+            break;
+        default:
+            AR_LOG_ERR(LOG_TAG, "cmd not found  %x ", cmd);
+            ret = AR_EFAILED;
+            break;
+    }
+    AR_LOG_INFO(LOG_TAG, "exit");
+    return ret;
+}
 
 int32_t process_record_request(uint8_t cmd,
                                 struct mcs_rec_ctxt* ctxt,
