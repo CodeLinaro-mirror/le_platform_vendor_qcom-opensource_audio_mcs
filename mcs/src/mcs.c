@@ -52,6 +52,7 @@
 #include <expat.h>
 #include <agm/agm_list.h>
 
+#define MAX_SESSIONS 16
 #define NO_OF_BUFS 4
 #define REC_BUF_SIZE 1920
 #define BUFFER_COUNT 32
@@ -111,6 +112,35 @@ struct mcs_rec_ctxt {
     struct pcm *pcm;
 };
 
+typedef struct mcs_play_2_ctxt {
+    unsigned int cur_state;
+    mcs_play_2_t cur_param;
+    ar_fhandle file_handle;
+    ar_osal_thread_t tid;
+    ar_osal_thread_attr_t tattr;
+    void *stream_handle;
+    size_t buffer_size;
+    unsigned int device;
+    char intf_name[100];
+    char snd_device_name[100];
+    struct pcm *pcm;
+} mcs_play_2_ctxt;
+
+typedef struct mcs_rec_2_ctxt {
+    unsigned int cur_state;
+    unsigned int dkv;
+    mcs_record_2_t cur_param;
+    ar_fhandle file_handle;
+    ar_osal_thread_t tid;
+    ar_osal_thread_attr_t tattr;
+    void *stream_handle;
+    size_t buffer_size;
+    unsigned int device;
+    char intf_name[100];
+    char snd_device_name[100];
+    struct pcm *pcm;
+} mcs_rec_2_ctxt;
+
 struct acdb_mcs {
     struct mcs_play_ctxt* pb_ctxt;
     struct mcs_rec_ctxt* rec_ctxt;
@@ -119,6 +149,16 @@ struct acdb_mcs {
     struct audio_route* audio_route;
     struct listnode devs_list;
 };
+
+typedef struct acdb_mcs_2 {
+    struct mcs_play_2_ctxt* pb_ctxt;
+    struct mcs_rec_2_ctxt* rec_ctxt;
+    struct mixer *mixer;
+    struct audio_route* audio_route;
+    ar_osal_mutex_t lock;
+    struct listnode devs_list;
+    uint32_t handle;
+} acdb_mcs_2;
 
 struct device_config {
     char name[80];
@@ -184,9 +224,18 @@ struct gsl_tag_module_info {
 #define PADDING_8BYTE_ALIGN(x)  ((((x) + 7) & 7) ^ 7)
 
 static struct acdb_mcs *mcs_info;
-
-struct audio_mixer* audio_mixer = NULL;
+static struct acdb_mcs_2 mcs_info_2[MAX_SESSIONS];
+mcs_play_t *mcs_play_ptr;
+mcs_record_t *mcs_record_ptr;
+mcs_play_2_t *mcs_play_2_ptr;
+mcs_record_2_t *mcs_record_2_ptr;
+struct audio_mixer *audio_mixer = NULL;
 char adev_info_xml_file[XML_PATH_MAX_LENGTH] = {0};
+ar_osal_mutex_t general_lock;
+
+/*To get different Frontend IDs for multiple session*/
+uint32_t PCM_PlAYBACK_FE[3] = {100, 102, 110};
+uint32_t PCM_RECORD_FE[3] = {111, 101, 112};
 
 enum pcm_channel_map
 {
@@ -219,31 +268,110 @@ enum stream_type {
     STREAM_COMPRESS,
 };
 
+enum xml_tags_t {
+    TAG_ROOT,
+    TAG_DEVICE,
+    TAG_USECASE
+};
+
 struct platform_xml_data{
     char data_buf[1024];
     size_t offs;
+    enum xml_tags_t tag;
+};
+
+struct mcs_cal_key {
+    struct listnode list_node;
+    struct agm_key_value ckv;
+};
+
+struct usecase_def {
+    struct listnode list_node;
+    uint32_t stream_type;
+    struct listnode ckv_list;
 };
 
 struct mcs_dev_def {
-   int32_t key_value;
-   char snd_device_name[24];
-   char back_end_name[32];
-   struct listnode list_node;
+    struct listnode list_node;
+    int32_t key_value;
+    char snd_device_name[32];
+    char back_end_name[32];
+    struct listnode usecase_list;
 };
+
+static struct agm_key_value default_ckv_list[] = {{VOLUME, LEVEL_0}};
 
 static int parse_and_update_audio_defs(char* adev_info_xml_file);
 static void start_tag(void *userdata, const XML_Char *tag_name,
     const XML_Char **attr);
 static void end_tag(void *userdata, const XML_Char *tag_name);
 static void handle_data(void *userdata, const char *s, int len);
-static void process_device_data(struct platform_xml_data *data,const XML_Char **attr);
+static void process_device_data(struct platform_xml_data *data,const XML_Char *tag_name);
+static void process_usecase_data(struct platform_xml_data *data,const XML_Char *tag_name);
+static void configure_device_list();
+static void configure_usecase_list();
+static void process_cal_data(struct platform_xml_data *data, const XML_Char **attr, const XML_Char *tag_name);
 static int32_t convert_char_to_hex(char* num);
+static void remove_spaces_from_string(char* str);
 
 static int set_device_media_config(struct mixer *mixer, unsigned int channels,
                 unsigned int rate, unsigned int bits, char *intf_name);
-static int set_metadata(struct mixer *mixer, int device, uint32_t val,
+static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t val,
                 enum stream_type stype, char *intf_name,
-                mcs_play_t *mcs_param);
+                void *mcs_param_ptr, uint32_t cmd);
+
+/*This func will provide a unique handle to each session.
+ *This will help to differentiate each session from each other*/
+int32_t get_available_mcs_info_2_struct_pointer()
+{
+    ar_osal_mutex_lock(general_lock);
+    int32_t i = 0;
+    while (i < MAX_SESSIONS)
+    {
+        if (mcs_info_2[i].handle == 0) {
+            AR_LOG_INFO(LOG_TAG, "Available Handle index : %d", i);
+            mcs_info_2[i].handle = i + 1;
+            ar_osal_mutex_unlock (general_lock);
+            return i;
+        }
+        i++;
+    }
+    AR_LOG_ERR(LOG_TAG, "No Handle available");
+    ar_osal_mutex_unlock(general_lock);
+    return -1;
+}
+
+/*This func will be used to set custom tagdata onto the gecko graph.
+ *Tagdata refers to stream or stream device related parameter payload which includes info like:
+ **InstanceID, ParamID, size, errorcode, param_payload*/
+static int set_tagdata(int device, void* payload, int size, int32_t handle_index)
+{
+    char* stream = "PCM";
+    char* control = "setParam";
+    char* mixer_str;
+    struct mixer_ctl* ctl;
+    int ctl_len = 0, ret = 0;
+
+    ctl_len = strlen(stream) + 4 + strlen(control) + 1;
+    mixer_str = calloc(1, ctl_len);
+    if (!mixer_str) {
+        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+        return -ENOMEM;
+    }
+    snprintf(mixer_str, ctl_len, "%s%d %s", stream, device, control);
+
+    ctl = mixer_get_ctl_by_name(mcs_info_2[handle_index].mixer, mixer_str);
+    if (!ctl) {
+        AR_LOG_ERR(LOG_TAG, "Invalid mixer control: %s\n", mixer_str);
+        free(mixer_str);
+        return -ENOENT;
+    }
+
+    ret = mixer_ctl_set_array(ctl, payload, size);
+    free(mixer_str);
+    AR_LOG_INFO(LOG_TAG, "Successfully set tag data");
+    return ret;
+}
 
 static unsigned int  bits_to_alsa_format(unsigned int bits)
 {
@@ -340,6 +468,30 @@ static unsigned int mcs_get_device_id(uint32_t device_id)
          return playback_device_id;
     else if (device_id == DEVICETX)
          return record_device_id;
+    return -1;
+
+}
+
+/*This func will be used in case of multiple playback/record sessions
+ *Each session should have different device id*/
+static unsigned int mcs_get_2_device_id(uint32_t device_id, int32_t index)
+{
+    AR_LOG_VERBOSE(LOG_TAG,"enter: device_id : %d, index : %d", device_id, index);
+    uint32_t playback_device_id, record_device_id;
+
+    if (device_id == DEVICERX) {
+        if (index < 3) {
+            playback_device_id = PCM_PlAYBACK_FE[index];
+            return playback_device_id;
+        }
+    } else if (device_id == DEVICETX) {
+        if (index < 3) {
+            record_device_id = PCM_RECORD_FE[index];
+            return record_device_id;
+        }
+    }
+
+    AR_LOG_ERR(LOG_TAG,"Device id is not available");
     return -1;
 
 }
@@ -583,7 +735,7 @@ static int32_t mcs_play_prepare(struct mcs_play_ctxt* ctxt)
     if (!ctxt->pcm || !pcm_is_ready(ctxt->pcm)) {
        AR_LOG_ERR(LOG_TAG, "Unable to open PCM device %u (%s)\n",
                 ctxt->device, pcm_get_error(ctxt->pcm));
-        ret -EINVAL;
+        ret = -EINVAL;
         goto exit;
     }
 
@@ -599,6 +751,181 @@ static int32_t mcs_play_prepare(struct mcs_play_ctxt* ctxt)
     }
 
     AR_LOG_VERBOSE(LOG_TAG, "exit");
+    return ret;
+
+err_pcm_close:
+    pcm_close(ctxt->pcm);
+exit:
+    if (ctxt->file_handle != NULL)
+        ar_fclose(ctxt->file_handle);
+    return ret;
+}
+
+static int32_t mcs_record_2_prepare(struct mcs_rec_2_ctxt* ctxt, int32_t handle_index)
+{
+    AR_LOG_VERBOSE(LOG_TAG,"enter: ctxt - %pK, handle : %d", ctxt, handle_index);
+    int ret = 0;
+    size_t size;
+    struct pcm_config config;
+    unsigned int period_size = 1024;
+    unsigned int period_count = 4;
+    int bits = 0;
+    int card = SND_CARD_VIRTUAL;
+
+    memset(&config, 0, sizeof(config));
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, " null pointer");
+        ret = AR_EBADPARAM;
+        return ret;
+    }
+
+    if (ctxt->cur_param.stream_properties.sample_rate != 0)
+        config.rate = ctxt->cur_param.stream_properties.sample_rate;
+    else
+        config.rate = 48000;
+    if (ctxt->cur_param.stream_properties.bit_width != 0)
+        bits = ctxt->cur_param.stream_properties.bit_width;
+    else
+        bits = 16;
+    if (ctxt->cur_param.stream_properties.num_channels != 0)
+        config.channels = ctxt->cur_param.stream_properties.num_channels;
+    else
+        config.channels = 1;
+    config.period_size = period_size;
+    config.period_count = period_count;
+
+    if (bits == 32)
+        config.format = PCM_FORMAT_S32_LE;
+    else if (bits == 24)
+        config.format = PCM_FORMAT_S24_3LE;
+    else if (bits == 16)
+        config.format = PCM_FORMAT_S16_LE;
+
+    config.start_threshold = 0;
+    config.stop_threshold = INT_MAX;
+    config.silence_threshold = 0;
+
+    if (ctxt->cur_param.write_to_file == 1) {
+        ret = ar_fopen(&ctxt->file_handle, ctxt->cur_param.filename,
+              AR_FOPEN_WRITE_ONLY);
+        AR_LOG_VERBOSE(LOG_TAG,"ar_fread file handle %pK file name %s",
+                         ctxt->file_handle, ctxt->cur_param.filename);
+        if (ret != 0) {
+            AR_LOG_ERR(LOG_TAG,"file open error");
+            return ret;
+        }
+    }
+
+    ctxt->pcm = pcm_open(card, ctxt->device, PCM_IN, &config);
+    if (!ctxt->pcm || !pcm_is_ready(ctxt->pcm)) {
+       AR_LOG_ERR(LOG_TAG, "Unable to open PCM device (%s)\n",
+                pcm_get_error(ctxt->pcm));
+        ret = -EINVAL;
+        goto exit;
+    }
+
+    size = pcm_frames_to_bytes(ctxt->pcm, pcm_get_buffer_size(ctxt->pcm));
+    ctxt->buffer_size = size;
+
+    AR_LOG_VERBOSE(LOG_TAG, "Capturing sample: %u ch, %u hz, %u bit\n",
+                      config.channels, config.rate,
+                      pcm_format_to_bits(config.format));
+
+    audio_route_apply_and_update_path(mcs_info_2[handle_index].audio_route,
+                                          ctxt->snd_device_name);
+    ret = pcm_start(ctxt->pcm);
+    if (ret < 0) {
+        AR_LOG_ERR(LOG_TAG, "start error\n");
+        goto err_pcm_close;
+    }
+
+    AR_LOG_INFO(LOG_TAG, "exit");
+    return ret;
+
+err_pcm_close:
+    pcm_close(ctxt->pcm);
+exit:
+    if (ctxt->file_handle != NULL){
+        AR_LOG_INFO(LOG_TAG,"file closed");
+        ar_fclose(ctxt->file_handle);
+    }
+    return ret;
+}
+
+static int32_t mcs_play_2_prepare(mcs_play_2_ctxt* ctxt, int32_t handle_index)
+{
+    AR_LOG_VERBOSE(LOG_TAG,"Enter: ctxt - %pK, handle : %d", ctxt, handle_index);
+
+    int ret = 0;
+    int i = 0;
+    size_t size;
+    size_t in_buf_size = 0;
+    struct pcm_config config;
+    unsigned int period_size = 1024;
+    unsigned int period_count = 4;
+    unsigned int bits = 0;
+    unsigned int card = SND_CARD_VIRTUAL;
+
+    memset(&config, 0, sizeof(config));
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, " null pointer");
+        ret = AR_EBADPARAM;
+        return ret;
+    }
+
+    config.channels = ctxt->cur_param.stream_properties.num_channels;
+    config.rate = ctxt->cur_param.stream_properties.sample_rate;
+    bits = ctxt->cur_param.stream_properties.bit_width;
+    config.period_size = period_size;
+    config.period_count = period_count;
+
+    if (bits == 32)
+        config.format = PCM_FORMAT_S32_LE;
+    else if (bits == 24)
+        config.format = PCM_FORMAT_S24_3LE;
+    else if (bits == 16)
+        config.format = PCM_FORMAT_S16_LE;
+    config.start_threshold = 0;
+    config.stop_threshold = INT_MAX;
+    config.silence_threshold = 0;
+
+
+    size = ctxt->cur_param.stream_properties.num_channels *
+           ctxt->cur_param.stream_properties.bit_width * BUFFER_COUNT;
+
+    ret = ar_fopen(&ctxt->file_handle, ctxt->cur_param.filename, AR_FOPEN_READ_ONLY);
+
+    AR_LOG_DEBUG(LOG_TAG, "%s:%d ar_fread file handle %pK",
+                 __func__, __LINE__, ctxt->file_handle);
+
+    if (ret != 0) {
+        AR_LOG_ERR(LOG_TAG, "file open error");
+        return ret;
+    }
+
+    ctxt->pcm = pcm_open(card, ctxt->device, PCM_OUT, &config);
+
+    if (!ctxt->pcm || !pcm_is_ready(ctxt->pcm)) {
+       AR_LOG_ERR(LOG_TAG, "Unable to open PCM device %u (%s)\n",
+                ctxt->device, pcm_get_error(ctxt->pcm));
+        ret = -EINVAL;
+        goto exit;
+    }
+
+    size = pcm_frames_to_bytes(ctxt->pcm, pcm_get_buffer_size(ctxt->pcm));
+    ctxt->buffer_size = size;
+
+    audio_route_apply_and_update_path(mcs_info_2[handle_index].audio_route,
+                                          ctxt->snd_device_name);
+
+
+    ret = pcm_start(ctxt->pcm);
+    if (ret < 0) {
+        AR_LOG_ERR(LOG_TAG, "start error\n");
+        goto err_pcm_close;
+    }
+
+    AR_LOG_INFO(LOG_TAG, "exit");
     return ret;
 
 err_pcm_close:
@@ -631,6 +958,33 @@ static int32_t mcs_play_close(struct mcs_play_ctxt* ctxt)
         status = ar_fclose(ctxt->file_handle);
     }
     audio_route_reset_and_update_path(mcs_info->audio_route,
+                                            ctxt->snd_device_name);
+    AR_LOG_INFO(LOG_TAG, "exit");
+    return status;
+}
+
+static int32_t mcs_play_2_close(struct mcs_play_2_ctxt* ctxt, int32_t handle_index)
+{
+    AR_LOG_VERBOSE(LOG_TAG, "enter: ctxt - %pK, handle_index : %d", ctxt, handle_index);
+    int status = 0;
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, "null pointer");
+        return AR_EBADPARAM;
+    }
+
+    status = pcm_stop(ctxt->pcm);
+    if (status != 0) {
+        AR_LOG_ERR(LOG_TAG, "stream stop failed");
+    }
+
+    status = pcm_close(ctxt->pcm);
+    if (status != 0) {
+        AR_LOG_ERR(LOG_TAG, "stream close failed");
+    }
+    if (ctxt->file_handle != NULL) {
+        status = ar_fclose(ctxt->file_handle);
+    }
+    audio_route_reset_and_update_path(mcs_info_2[handle_index].audio_route,
                                             ctxt->snd_device_name);
     AR_LOG_INFO(LOG_TAG, "exit");
     return status;
@@ -712,7 +1066,104 @@ static void mcs_play_sample(void *txt)
             }
         }
     } while ((ctxt->cur_state == MCS_STATE_RUNNING) && num_read > 0);
-    AR_LOG_VERBOSE(LOG_TAG, "exit");
+    AR_LOG_INFO(LOG_TAG, "exit");
+    free(buffer);
+    return;
+err:
+    if (buffer)
+        free(buffer);
+fileclose:
+    if (ctxt->file_handle)
+        ar_fclose(ctxt->file_handle);
+}
+
+static void mcs_play_2_sample(void *txt)
+{
+    AR_LOG_VERBOSE(LOG_TAG, "enter: txt - %pK", txt);
+
+    if (txt == NULL) {
+        AR_LOG_ERR(LOG_TAG, "null pointer");
+        return;
+    }
+
+    mcs_play_2_ctxt *ctxt = (mcs_play_2_ctxt*)txt;
+    char * buffer = NULL;
+    int status;
+    int total_bytes_to_play = 0;
+    int bytes_count = 0;
+    int replay = 0;
+    size_t file_size = 0;
+    size_t size, num_read, num_read1;
+    ar_fhandle file;
+
+    if (ctxt->cur_param.playback_duration_sec > 0)
+    {
+        total_bytes_to_play = ctxt->cur_param.playback_duration_sec *
+                              ctxt->cur_param.stream_properties.sample_rate *
+                              ctxt->cur_param.stream_properties.num_channels *
+                              ctxt->cur_param.stream_properties.bit_width / 8;
+        replay = 1;
+    }
+    else
+    {
+        return;
+    }
+
+    size = ctxt->buffer_size;
+    buffer = malloc(size);
+    if (!buffer) {
+        AR_LOG_ERR(LOG_TAG, "Unable to allocate %d bytes\n", size);
+        goto fileclose;
+    }
+
+    file_size = ar_fsize(ctxt->file_handle);
+    if (file_size == AR_EFAILED || file_size == AR_EBADPARAM) {
+        AR_LOG_ERR(LOG_TAG, "file size error %d", file_size);
+        if (replay == 1)
+            goto err;
+    }
+
+    AR_LOG_INFO(LOG_TAG, "buffer address %pK", buffer);
+    AR_LOG_VERBOSE(LOG_TAG, "playing sample\n");
+
+    do {
+        status = ar_fread(ctxt->file_handle, (void*)buffer, size, &num_read);
+        AR_LOG_INFO(LOG_TAG, "ar_fread file handle %pK", ctxt->file_handle);
+        if (status < 0) {
+            AR_LOG_ERR(LOG_TAG, "ar read failed");
+            break;
+        }
+        if (num_read > 0) {
+            AR_LOG_INFO(LOG_TAG, "Before pcm_write\n");
+            if (pcm_write(ctxt->pcm, buffer, num_read)) {
+                AR_LOG_ERR(LOG_TAG, "Error playing sample\n");
+                break;
+            }
+
+            bytes_count += num_read;
+            AR_LOG_INFO(LOG_TAG, "%d bytes played", bytes_count);
+            if (bytes_count >= total_bytes_to_play) {
+                AR_LOG_INFO(LOG_TAG, "%d total bytes played", bytes_count);
+                break;
+            }
+        } else if (num_read == 0) {
+            if ((bytes_count % file_size) == 0) {
+                status = pcm_stop(ctxt->pcm);
+                AR_LOG_INFO(LOG_TAG, " pause playing sample");
+                status = ar_fseek(ctxt->file_handle, 0, AR_FSEEK_BEGIN);
+                AR_LOG_INFO(LOG_TAG, " fseek status = %d", status);
+                num_read = size;
+                status = pcm_start(ctxt->pcm);
+                if (status < 0) {
+                    AR_LOG_ERR(LOG_TAG, "start error\n");
+                    goto err;
+                }
+                AR_LOG_INFO(LOG_TAG, " resume playing sample");
+            }
+        }
+    } while ((ctxt->cur_state == MCS_STATE_RUNNING) && num_read > 0);
+
+    AR_LOG_INFO(LOG_TAG, "exit");
     free(buffer);
     return;
 err:
@@ -767,13 +1218,12 @@ int32_t process_playback_request(uint8_t cmd,
     int no_of_devices = 0;
     int i = 0;
     int j = 0;
-    void *tid1 = NULL;
-    void *tid2 = NULL;
     int no_of_kv_pairs = 0;
     unsigned int sample_rate = 44100;
     unsigned int channels = 1;
     unsigned int bit_width = 16;
     uint8_t ch_mask = 0;
+    int device_id = 0;
 
     if (ctxt == NULL) {
         AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
@@ -815,6 +1265,7 @@ int32_t process_playback_request(uint8_t cmd,
                             AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
                             return ret;
                         }
+                        device_id = param->graph_key_vector.kvp[i].value;
                     }
                 }
             }
@@ -832,8 +1283,8 @@ int32_t process_playback_request(uint8_t cmd,
                 return AR_EFAILED;
             }
           /* set audio interface metadata mixer control */
-            if (set_metadata(mcs_info->mixer, ctxt->device, PCM_LL_PLAYBACK,
-                                                  STREAM_PCM, NULL, param)) {
+            if (set_metadata(mcs_info->mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
+                                                  STREAM_PCM, NULL, param, MCS_CMD_PLAY)) {
                 AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
                 return AR_EFAILED;
             }
@@ -879,6 +1330,138 @@ int32_t process_playback_request(uint8_t cmd,
     return ret;
 }
 
+int32_t process_playback_2_request(uint8_t cmd,
+                                   mcs_play_2_ctxt* ctxt,
+                                   mcs_play_2_t* param, int32_t handle_index, int32_t rx_dev_counter)
+{
+    AR_LOG_INFO(LOG_TAG, "Enter cmd = %x", cmd);
+
+    int ret = 0;
+    int no_of_devices = 0;
+    int i = 0;
+    int no_of_kv_pairs = 0;
+    unsigned int sample_rate = 44100;
+    unsigned int channels = 1;
+    unsigned int bit_width = 16;
+    uint8_t ch_mask = 0;
+    int device_id = 0;
+
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+        return AR_EBADPARAM;
+    }
+
+    switch(cmd) {
+        case MCS_START:
+            AR_LOG_INFO(LOG_TAG, "MCS Playback 2 start\n");
+            if (param == NULL || param->graph_key_vector.kvp == NULL
+                || param->cal_key_vector.kvp == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                return AR_EBADPARAM;
+            }
+            if (ctxt->cur_state == MCS_STATE_IDLE) {
+                memcpy(&ctxt->cur_param, param, sizeof(ctxt->cur_param));
+                no_of_kv_pairs = param->graph_key_vector.num_kvps;
+
+                for (i = 0; i < no_of_kv_pairs; i++) {
+                    if (param->graph_key_vector.kvp[i].key == STREAMRX) {
+                        sample_rate = param->device_properties.sample_rate;
+                        bit_width = param->device_properties.bit_width;
+                        channels = param->device_properties.num_channels;
+                    }
+                    else if (param->graph_key_vector.kvp[i].key == DEVICERX) {
+                        no_of_devices++;
+                        ctxt->device = mcs_get_2_device_id(param->graph_key_vector.kvp[i].key, rx_dev_counter);
+
+                        if (ctxt->device < 0) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting device_id");
+                            return ctxt->device;
+                        }
+                        ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
+                                                              ctxt->intf_name);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
+                            return ret;
+                        }
+                        ret = mcs_get_snd_device_name(param->graph_key_vector.kvp[i].value,
+                                                       ctxt->snd_device_name, channels, ch_mask);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
+                            return ret;
+                        }
+                        device_id = param->graph_key_vector.kvp[i].value;
+                    }
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, " current state is not proper");
+                ret = -EINVAL;
+                return ret;
+            }
+            AR_LOG_INFO(LOG_TAG, "no of devices %d %pK", no_of_devices, ctxt);
+
+           /* set device/audio_intf media config mixer control */
+            if (set_device_media_config(mcs_info_2[handle_index].mixer, channels, sample_rate,
+                                                bit_width, ctxt->intf_name)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set device media config\n");
+                return AR_EFAILED;
+            }
+            /* set audio interface metadata mixer control */
+            if (set_metadata(mcs_info_2[handle_index].mixer, ctxt->device, device_id, PCM_LL_PLAYBACK,
+                                                  STREAM_PCM, NULL, param, MCS_CMD_PLAY_2)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
+                return AR_EFAILED;
+            }
+
+            /*set custom param_payload*/
+            if (param->tag_data) {
+                if (set_tagdata(ctxt->device, param->tag_data, param->tag_data_size, handle_index)) {
+                    AR_LOG_ERR(LOG_TAG, "Failed to set tagdata\n");
+                }
+            }
+
+            if (connect_audio_intf_to_stream(mcs_info_2[handle_index].mixer, ctxt->device,
+                                        ctxt->intf_name, STREAM_PCM, true)) {
+                AR_LOG_ERR(LOG_TAG, "Failed to connect pcm to audio interface\n");
+                return AR_EFAILED;
+            }
+
+            ret = mcs_play_2_prepare (ctxt, handle_index);
+
+            if (ret == 0) {
+                ctxt->cur_state = MCS_STATE_RUNNING;
+                ret = ar_osal_thread_create(&mcs_info_2[handle_index].pb_ctxt->tid,
+                                  &mcs_info_2[handle_index].pb_ctxt->tattr, mcs_play_2_sample,
+                                                               (void *)ctxt);
+                if (ret != 0) {
+                    ctxt->cur_state = MCS_STATE_IDLE;
+                    AR_LOG_ERR(LOG_TAG, "MCS Playback 2 start thread failed\n");
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, "MCS Playback 2 start failed\n");
+            }
+            break;
+        case MCS_STOP:
+            AR_LOG_INFO(LOG_TAG, "MCS Playback 2 stop\n");
+            if (ctxt->cur_state != MCS_STATE_IDLE) {
+                AR_LOG_INFO(LOG_TAG, "%s:%d mcs_stop called", __func__, __LINE__);
+                ctxt->cur_state = MCS_STATE_STOPPING;
+                ret = ar_osal_thread_join_destroy(mcs_info_2[handle_index].pb_ctxt->tid);
+                ret = mcs_play_2_close(ctxt, handle_index);
+                ctxt->cur_state = MCS_STATE_IDLE;
+                AR_LOG_INFO(LOG_TAG, "%s:%d Play 2 stopped", __func__, __LINE__);
+            }
+            break;
+        default:
+            AR_LOG_ERR(LOG_TAG, "cmd not found  %x ", cmd);
+            ret = AR_EFAILED;
+            break;
+    }
+    AR_LOG_INFO(LOG_TAG, "exit");
+    return ret;
+}
+
 static int set_device_media_config(struct mixer *mixer, unsigned int channels,
                  unsigned int rate, unsigned int bits, char *intf_name)
 {
@@ -920,13 +1503,13 @@ static int set_device_media_config(struct mixer *mixer, unsigned int channels,
 }
 
 
-static int set_metadata(struct mixer *mixer, int device, uint32_t val,
+static int set_metadata(struct mixer *mixer, int device, int device_id, uint32_t val,
                  enum stream_type stype, char *intf_name,
-                 mcs_play_t *mcs_param)
+                 void *mcs_param, uint32_t mcs_param_type)
 {
     char *stream = "PCM";
     char *control = "metadata";
-    char *mixer_str;
+    char *mixer_str = NULL;
     struct mixer_ctl *ctl;
     uint8_t *metadata = NULL;
     struct agm_key_value *gkv = NULL, *ckv = NULL;
@@ -939,87 +1522,297 @@ static int set_metadata(struct mixer *mixer, int device, uint32_t val,
     if (intf_name)
         type = intf_name;
 
-    ret = set_agm_stream_metadata_type(device, type, stype);
-    if (ret)
+    switch(mcs_param_type) {
+        case MCS_CMD_PLAY:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_PLAY");
+            mcs_play_ptr = (mcs_play_t*) mcs_param;
+            ret = set_agm_stream_metadata_type(device, type, stype);
+            if (ret)
+                return ret;
+
+            num_gkv = mcs_play_ptr->graph_key_vector.num_kvps;
+            gkv_size = num_gkv * sizeof(struct agm_key_value);
+            ckv_size = num_ckv * sizeof(struct agm_key_value);
+            prop_size = sizeof(struct prop_data) + (num_props * sizeof(uint32_t));
+
+            metadata = calloc(1, sizeof(num_gkv) + sizeof(num_ckv) + gkv_size +
+                                                     ckv_size + prop_size);
+            if (!metadata) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto err_ret;
+            }
+
+            ckv = calloc(num_ckv, sizeof(struct agm_key_value));
+            if (!ckv) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_metadata;
+            }
+
+            prop = calloc(1, prop_size);
+            if (!prop) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_ckv;
+            }
+
+            index = 0;
+            ckv[index].key = VOLUME;
+            ckv[index].value = LEVEL_0;
+
+            prop->prop_id = 0;  //Update prop_id here
+            prop->num_values = num_props;
+
+            memcpy(metadata, &num_gkv, sizeof(num_gkv));
+            offset += sizeof(num_gkv);
+            memcpy(metadata + offset, mcs_play_ptr->graph_key_vector.kvp, gkv_size);
+            offset += gkv_size;
+            memcpy(metadata + offset, &num_ckv, sizeof(num_ckv));
+
+            offset += sizeof(num_ckv);
+            memcpy(metadata + offset, ckv, ckv_size);
+            offset += ckv_size;
+            memcpy(metadata + offset, prop, prop_size);
+
+            ctl_len = strlen(stream) + 4 + strlen(control) + 1;
+            /* Here the value 4 represents the lenght of the device_id passed*/
+
+            mixer_str = calloc(1, ctl_len);
+            if (!mixer_str) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_prop;
+            }
+            snprintf(mixer_str, ctl_len, "%s%d %s", stream, device, control);
+
+            AR_LOG_DEBUG(LOG_TAG, "%s - mixer -%s-\n", __func__, mixer_str);
+            ctl = mixer_get_ctl_by_name(mixer, mixer_str);
+            if (!ctl) {
+                AR_LOG_ERR(LOG_TAG, "Invalid mixer control: %s\n", mixer_str);
+                ret = -ENOENT;
+                goto free_mixer_str;
+            }
+            ret = mixer_ctl_set_array(ctl, metadata, sizeof(num_gkv) + sizeof(num_ckv) +
+            gkv_size + ckv_size + prop_size);
+            break;
+
+        case MCS_CMD_REC:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_REC");
+            mcs_record_ptr = (mcs_record_t *)mcs_param;
+            ret = set_agm_stream_metadata_type(device, type, stype);
+            if (ret)
+                return ret;
+
+            num_gkv = mcs_record_ptr->graph_key_vector.num_kvps;
+            gkv_size = num_gkv * sizeof(struct agm_key_value);
+            ckv_size = num_ckv * sizeof(struct agm_key_value);
+            prop_size = sizeof(struct prop_data) + (num_props * sizeof(uint32_t));
+
+            metadata = calloc(1, sizeof(num_gkv) + sizeof(num_ckv) + gkv_size +
+                                                     ckv_size + prop_size);
+            if (!metadata) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto err_ret;
+            }
+
+            ckv = calloc(num_ckv, sizeof(struct agm_key_value));
+            if (!ckv) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_metadata;
+            }
+
+            prop = calloc(1, prop_size);
+            if (!prop) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_ckv;
+            }
+
+            index = 0;
+            ckv[index].key = VOLUME;
+            ckv[index].value = LEVEL_0;
+
+            prop->prop_id = 0;  //Update prop_id here
+            prop->num_values = num_props;
+
+            memcpy(metadata, &num_gkv, sizeof(num_gkv));
+            offset += sizeof(num_gkv);
+            memcpy(metadata + offset, mcs_record_ptr->graph_key_vector.kvp, gkv_size);
+            offset += gkv_size;
+            memcpy(metadata + offset, &num_ckv, sizeof(num_ckv));
+
+            offset += sizeof(num_ckv);
+            memcpy(metadata + offset, ckv, ckv_size);
+            offset += ckv_size;
+            memcpy(metadata + offset, prop, prop_size);
+
+            ctl_len = strlen(stream) + 4 + strlen(control) + 1;
+            /* Here the value 4 represents the lenght of the device_id passed*/
+
+            mixer_str = calloc(1, ctl_len);
+            if (!mixer_str) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_prop;
+            }
+            snprintf(mixer_str, ctl_len, "%s%d %s", stream, device, control);
+
+            AR_LOG_VERBOSE(LOG_TAG, "%s - mixer -%s-\n", __func__, mixer_str);
+            ctl = mixer_get_ctl_by_name(mixer, mixer_str);
+            if (!ctl) {
+                AR_LOG_ERR(LOG_TAG, "Invalid mixer control: %s\n", mixer_str);
+                ret = -ENOENT;
+                goto free_mixer_str;
+            }
+            ret = mixer_ctl_set_array(ctl, metadata, sizeof(num_gkv) + sizeof(num_ckv) +
+            gkv_size + ckv_size + prop_size);
+            break;
+
+        case MCS_CMD_PLAY_2:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_PLAY 2");
+            mcs_play_2_ptr = (mcs_play_2_t *)mcs_param;
+            ret = set_agm_stream_metadata_type(device, type, stype);
+            if (ret)
+                return ret;
+
+            num_gkv = mcs_play_2_ptr->graph_key_vector.num_kvps;
+            num_ckv = mcs_play_2_ptr->cal_key_vector.num_kvps;
+            gkv_size = num_gkv * sizeof(struct agm_key_value);
+            ckv_size = num_ckv * sizeof(struct agm_key_value);
+            prop_size = sizeof(struct prop_data) + (num_props * sizeof(uint32_t));
+
+            metadata = calloc(1, sizeof(num_gkv) + sizeof(num_ckv) + gkv_size +
+                                                     ckv_size + prop_size);
+            if (!metadata) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto err_ret;
+            }
+
+            prop = calloc(1, prop_size);
+            if (!prop) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_ckv;
+            }
+
+            prop->prop_id = 0;  //Update prop_id here
+            prop->num_values = num_props;
+
+            memcpy(metadata, &num_gkv, sizeof(num_gkv));
+            offset += sizeof(num_gkv);
+            memcpy(metadata + offset, mcs_play_2_ptr->graph_key_vector.kvp, gkv_size);
+            offset += gkv_size;
+            memcpy(metadata + offset, &num_ckv, sizeof(num_ckv));
+            offset += sizeof(num_ckv);
+            memcpy(metadata + offset, mcs_play_2_ptr->cal_key_vector.kvp, ckv_size);
+            offset += ckv_size;
+            memcpy(metadata + offset, prop, prop_size);
+
+            ctl_len = strlen(stream) + 4 + strlen(control) + 1;
+            /* Here the value 4 represents the lenght of the device_id passed*/
+
+            mixer_str = calloc(1, ctl_len);
+            if (!mixer_str) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_prop;
+            }
+            snprintf(mixer_str, ctl_len, "%s%d %s", stream, device, control);
+
+            AR_LOG_VERBOSE(LOG_TAG, "%s - mixer -%s-\n", __func__, mixer_str);
+            ctl = mixer_get_ctl_by_name(mixer, mixer_str);
+            if (!ctl) {
+                AR_LOG_ERR(LOG_TAG, "Invalid mixer control: %s\n", mixer_str);
+                ret = -ENOENT;
+                goto free_mixer_str;
+            }
+            ret = mixer_ctl_set_array(ctl, metadata, sizeof(num_gkv) + sizeof(num_ckv) +
+            gkv_size + ckv_size + prop_size);
+            break;
+
+        case MCS_CMD_REC_2:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_REC 2");
+            mcs_record_2_ptr = (mcs_record_2_t *)mcs_param;
+            ret = set_agm_stream_metadata_type(device, type, stype);
+            if (ret)
+                return ret;
+
+            num_gkv = mcs_record_2_ptr->graph_key_vector.num_kvps;
+            num_ckv = mcs_record_2_ptr->cal_key_vector.num_kvps;
+            gkv_size = num_gkv * sizeof(struct agm_key_value);
+            ckv_size = num_ckv * sizeof(struct agm_key_value);
+            prop_size = sizeof(struct prop_data) + (num_props * sizeof(uint32_t));
+
+            metadata = calloc(1, sizeof(num_gkv) + sizeof(num_ckv) + gkv_size +
+                                                     ckv_size + prop_size);
+            if (!metadata) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto err_ret;
+            }
+
+            prop = calloc(1, prop_size);
+            if (!prop) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_ckv;
+            }
+
+            prop->prop_id = 0;  //Update prop_id here
+            prop->num_values = num_props;
+
+            memcpy(metadata, &num_gkv, sizeof(num_gkv));
+            offset += sizeof(num_gkv);
+            memcpy(metadata + offset, mcs_record_2_ptr->graph_key_vector.kvp, gkv_size);
+            offset += gkv_size;
+            memcpy(metadata + offset, &num_ckv, sizeof(num_ckv));
+
+            offset += sizeof(num_ckv);
+            memcpy(metadata + offset, mcs_record_2_ptr->cal_key_vector.kvp, ckv_size);
+            offset += ckv_size;
+            memcpy(metadata + offset, prop, prop_size);
+
+            ctl_len = strlen(stream) + 4 + strlen(control) + 1;
+            /* Here the value 4 represents the lenght of the device_id passed*/
+
+            mixer_str = calloc(1, ctl_len);
+            if (!mixer_str) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -ENOMEM;
+                goto free_prop;
+            }
+            snprintf(mixer_str, ctl_len, "%s%d %s", stream, device, control);
+
+            AR_LOG_VERBOSE(LOG_TAG, "%s - mixer -%s-\n", __func__, mixer_str);
+            ctl = mixer_get_ctl_by_name(mixer, mixer_str);
+            if (!ctl) {
+                AR_LOG_ERR(LOG_TAG, "Invalid mixer control: %s\n", mixer_str);
+                ret = -ENOENT;
+                goto free_mixer_str;
+            }
+            ret = mixer_ctl_set_array(ctl, metadata, sizeof(num_gkv) + sizeof(num_ckv) +
+            gkv_size + ckv_size + prop_size);
+            break;
+        default:
+            AR_LOG_ERR(LOG_TAG, "Invalid command");
+            ret = AR_EFAILED;
+            break;
+    }
+    free_mixer_str:
+        if(mixer_str)
+            free(mixer_str);
+    free_prop:
+        free(prop);
+    free_ckv:
+        free(ckv);
+    free_metadata:
+        free(metadata);
+    err_ret:
         return ret;
-
-    num_gkv = mcs_param->graph_key_vector.num_kvps;
-    gkv_size = num_gkv * sizeof(struct agm_key_value);
-    ckv_size = num_ckv * sizeof(struct agm_key_value);
-    prop_size = sizeof(struct prop_data) + (num_props * sizeof(uint32_t));
-
-    metadata = calloc(1, sizeof(num_gkv) + sizeof(num_ckv) + gkv_size +
-                                                 ckv_size + prop_size);
-    if (!metadata) {
-        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
-        ret = -ENOMEM;
-        goto err_ret;
-    }
-
-    ckv = calloc(num_ckv, sizeof(struct agm_key_value));
-    if (!ckv) {
-        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
-        ret = -ENOMEM;
-        goto free_metadata;
-    }
-
-    prop = calloc(1, prop_size);
-    if (!prop) {
-        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
-        ret = -ENOMEM;
-        goto free_ckv;
-    }
-
-    index = 0;
-    ckv[index].key = VOLUME;
-    ckv[index].value = LEVEL_0;
-
-    prop->prop_id = 0;  //Update prop_id here
-    prop->num_values = num_props;
-
-    memcpy(metadata, &num_gkv, sizeof(num_gkv));
-    offset += sizeof(num_gkv);
-    memcpy(metadata + offset, mcs_param->graph_key_vector.kvp, gkv_size);
-    offset += gkv_size;
-    memcpy(metadata + offset, &num_ckv, sizeof(num_ckv));
-
-    offset += sizeof(num_ckv);
-    memcpy(metadata + offset, ckv, ckv_size);
-    offset += ckv_size;
-    memcpy(metadata + offset, prop, prop_size);
-
-    ctl_len = strlen(stream) + 4 + strlen(control) + 1;
-    /* Here the value 4 represents the lenght of the device_id passed*/
-
-    mixer_str = calloc(1, ctl_len);
-    if (!mixer_str) {
-        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
-        ret = -ENOMEM;
-        goto free_prop;
-    }
-    snprintf(mixer_str, ctl_len, "%s%d %s", stream, device, control);
-
-    AR_LOG_VERBOSE(LOG_TAG, "%s - mixer -%s-\n", __func__, mixer_str);
-    ctl = mixer_get_ctl_by_name(mixer, mixer_str);
-    if (!ctl) {
-        AR_LOG_ERR(LOG_TAG, "Invalid mixer control: %s\n", mixer_str);
-        ret = -ENOENT;
-        goto free_mixer_str;
-    }
-
-    ret = mixer_ctl_set_array(ctl, metadata, sizeof(num_gkv) + sizeof(num_ckv) +
-                                             gkv_size + ckv_size + prop_size);
-
-free_mixer_str:
-    free(mixer_str);
-free_prop:
-    free(prop);
-free_ckv:
-    free(ckv);
-free_metadata:
-    free(metadata);
-err_ret:
-    return ret;
 }
 
 
@@ -1096,6 +1889,79 @@ fileclose:
 
 }
 
+static void mcs_record_2_sample(void *txt)
+{
+    AR_LOG_VERBOSE(LOG_TAG, "enter : txt %pK", txt);
+    mcs_rec_2_ctxt* ctxt = (mcs_rec_2_ctxt*) txt;
+    char * buffer;
+    int status;
+    size_t size, num_read;
+    int total_bytes_to_record = 0;
+    int bytes_count = 0;
+    ssize_t bytes_read = 0;
+    int replay = 0;
+    struct wav_header header;
+
+    header.riff_id = ID_RIFF;
+    header.riff_sz = 0;
+    header.riff_fmt = ID_WAVE;
+    header.fmt_id = ID_FMT;
+    header.fmt_sz = 16;
+    header.audio_format = FORMAT_PCM;
+    header.num_channels = ctxt->cur_param.stream_properties.num_channels;
+    header.sample_rate = ctxt->cur_param.stream_properties.sample_rate;
+    header.bits_per_sample = ctxt->cur_param.stream_properties.bit_width;
+    header.byte_rate = (header.bits_per_sample / 8) * header.num_channels * header.sample_rate;
+    header.block_align = header.num_channels * (header.bits_per_sample / 8);
+    header.data_id = ID_DATA;
+
+    ar_fseek(ctxt->file_handle, sizeof(struct wav_header), 0);
+
+    if (ctxt->cur_param.record_duration_sec > 0) {
+        total_bytes_to_record = ctxt->cur_param.record_duration_sec *
+                    ctxt->cur_param.stream_properties.sample_rate *
+                    ctxt->cur_param.stream_properties.num_channels *
+                    ctxt->cur_param.stream_properties.bit_width / 8;
+        replay = 1;
+    }
+
+    size = ctxt->buffer_size;
+    buffer = malloc(size);
+    if (!buffer) {
+        AR_LOG_ERR(LOG_TAG, "Unable to allocate %d bytes\n",size);
+        goto fileclose;
+    }
+
+    while (ctxt->cur_state == MCS_STATE_RUNNING) {
+        bytes_read = pcm_read(ctxt->pcm, buffer, size);
+        if (ctxt->cur_param.write_to_file == 1) {
+            AR_LOG_INFO(LOG_TAG, "bytes recorded =%d ", bytes_read);
+            status = ar_fwrite(ctxt->file_handle, buffer, size, &num_read);
+            AR_LOG_INFO(LOG_TAG, "ar_fread file handle %pK", ctxt->file_handle);
+            bytes_count += num_read;
+            if ((ctxt->cur_param.record_duration_sec > 0) &&
+                (bytes_count >= total_bytes_to_record)) {
+                AR_LOG_INFO(LOG_TAG, "total bytes recorded =%d ", bytes_count);
+                break;
+            }
+        }
+    }
+
+    header.data_sz = pcm_bytes_to_frames(ctxt->pcm, bytes_read) * header.block_align;
+    header.riff_sz = header.data_sz + sizeof(header) - 8;
+    ar_fseek(ctxt->file_handle, 0, 0);
+    ar_fwrite(ctxt->file_handle, &header, sizeof(struct wav_header), &num_read);
+
+    AR_LOG_INFO(LOG_TAG, "exit");
+    if (buffer)
+        free(buffer);
+    return;
+fileclose:
+    if (ctxt->file_handle)
+        ar_fclose(ctxt->file_handle);
+
+}
+
 static int32_t mcs_record_close(struct mcs_rec_ctxt* ctxt)
 {
     AR_LOG_VERBOSE(LOG_TAG, "enter - ctxt %pK", ctxt);
@@ -1123,6 +1989,37 @@ static int32_t mcs_record_close(struct mcs_rec_ctxt* ctxt)
     AR_LOG_INFO(LOG_TAG, "exit");
     return status;
 }
+
+static int32_t mcs_record_2_close(struct mcs_rec_2_ctxt* ctxt, int32_t handle_index)
+{
+    AR_LOG_VERBOSE(LOG_TAG, "enter - ctxt %pK, handle_index : %d", ctxt, handle_index);
+    int status = 0;
+
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, " null pointer");
+        return AR_EBADPARAM;
+    }
+
+    status = pcm_stop(ctxt->pcm);
+    if (status != 0) {
+        AR_LOG_ERR(LOG_TAG, "stream stop failed");
+    }
+    status = pcm_close(ctxt->pcm);
+    if (status != 0) {
+        AR_LOG_ERR(LOG_TAG, "stream close failed");
+    }
+    if (ctxt->cur_param.write_to_file == 1) {
+        if (ctxt->file_handle != NULL) {
+            status = ar_fclose(ctxt->file_handle);
+        }
+    }
+
+    audio_route_reset_and_update_path(mcs_info_2[handle_index].audio_route,
+                                            ctxt->snd_device_name);
+    AR_LOG_INFO(LOG_TAG, "exit");
+    return status;
+}
+
 int set_audio_intf_metadata(struct mixer *mixer, char *intf_name, unsigned int dkv,
                                 enum dir usecase, int rate, int bitwidth, uint32_t val)
 {
@@ -1425,9 +2322,6 @@ int32_t process_record_request(uint8_t cmd,
     int ret = 0;
     int no_of_devices = 0;
     int i = 0;
-    int j = 0;
-    void *tid1 = NULL;
-    void *tid2 = NULL;
     int no_of_kv_pairs = 0;
     uint8_t ch_mask = 0;
     struct device_config dev_config, stream_config;
@@ -1437,6 +2331,7 @@ int32_t process_record_request(uint8_t cmd,
     stream_config.sample_rate = 48000;
     stream_config.channels = 1;
     stream_config.bit_width = 16;
+    int device_id = 0;
 
     if (ctxt == NULL) {
         AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
@@ -1471,11 +2366,12 @@ int32_t process_record_request(uint8_t cmd,
                         }
                         ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
                                                               ctxt->intf_name);
-                        ctxt->dkv = param->graph_key_vector.kvp[i].value;
                         if (ret) {
                             AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
                             return ret;
                         }
+
+                        ctxt->dkv = param->graph_key_vector.kvp[i].value;
 
                         if (param->device_properties.sample_rate != 0)
                             dev_config.sample_rate = param->device_properties.sample_rate;
@@ -1494,6 +2390,7 @@ int32_t process_record_request(uint8_t cmd,
                             AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
                             return AR_EFAILED;
                         }
+                        device_id = param->graph_key_vector.kvp[i].value;
                     }
                 }
             }
@@ -1515,8 +2412,8 @@ int32_t process_record_request(uint8_t cmd,
                 return AR_EFAILED;
             }
 
-            if (set_metadata(mcs_info->mixer, ctxt->device, PCM_RECORD,
-                                                 STREAM_PCM, NULL, (mcs_play_t *)param)) {
+            if (set_metadata(mcs_info->mixer, ctxt->device, device_id, PCM_RECORD,
+                                                 STREAM_PCM, NULL, param, MCS_CMD_REC)) {
                 AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
                 return AR_EFAILED;
             }
@@ -1569,27 +2466,317 @@ int32_t process_record_request(uint8_t cmd,
     return ret;
 }
 
+int32_t process_record_2_request(uint8_t cmd,
+                                struct mcs_rec_2_ctxt* ctxt,
+                                mcs_record_2_t *param, int32_t handle_index, int32_t tx_dev_counter)
+{
+    AR_LOG_INFO(LOG_TAG, "enter - ctxt %pK, cmd = %x", ctxt, cmd);
+
+    int ret = 0;
+    int no_of_devices = 0;
+    int i = 0;
+    int no_of_kv_pairs = 0;
+    struct device_config dev_config, stream_config;
+    dev_config.sample_rate = 48000;
+    dev_config.channels = 1;
+    dev_config.bit_width = 16;
+    stream_config.sample_rate = 48000;
+    stream_config.channels = 1;
+    stream_config.bit_width = 16;
+    uint8_t ch_mask = 0;
+    int device_id = 0;
+
+    if (ctxt == NULL) {
+        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+        return AR_EBADPARAM;
+    }
+
+    switch(cmd) {
+        case MCS_START:
+            AR_LOG_INFO(LOG_TAG, "MCS Record 2 Start");
+            if (param == NULL || param->graph_key_vector.kvp == NULL ||
+                param->cal_key_vector.kvp == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                return AR_EBADPARAM;
+            }
+            if (ctxt->cur_state == MCS_STATE_IDLE) {
+                memcpy(&ctxt->cur_param, param, sizeof(ctxt->cur_param));
+                no_of_kv_pairs = param->graph_key_vector.num_kvps;
+                for (i = 0; i < no_of_kv_pairs; i++) {
+                    if (param->graph_key_vector.kvp[i].key == STREAMTX) {
+                       if (param->stream_properties.sample_rate != 0)
+                           stream_config.sample_rate = param->stream_properties.sample_rate;
+                       if (param->stream_properties.bit_width != 0)
+                           stream_config.bit_width = param->stream_properties.bit_width;
+                       if (param->stream_properties.num_channels != 0)
+                           stream_config.channels = param->stream_properties.num_channels;
+                    }
+                    else if (param->graph_key_vector.kvp[i].key == DEVICETX) {
+                        no_of_devices++;
+                        ctxt->device = mcs_get_2_device_id(param->graph_key_vector.kvp[i].key, tx_dev_counter);
+
+                        if (ctxt->device < 0) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting device_id");
+                            return ctxt->device;
+                        }
+
+                        ret = mcs_get_intf_name(param->graph_key_vector.kvp[i].value,
+                                                              ctxt->intf_name);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting audio_intf name");
+                            return ret;
+                        }
+
+                        ctxt->dkv = param->graph_key_vector.kvp[i].value;
+                        if (param->device_properties.sample_rate != 0)
+                            dev_config.sample_rate = param->device_properties.sample_rate;
+                        if (param->device_properties.bit_width != 0)
+                            dev_config.bit_width = param->device_properties.bit_width;
+                        if (param->device_properties.num_channels != 0) {
+                            dev_config.channels = param->device_properties.num_channels;
+                            if (dev_config.channels == 1) {
+                                ch_mask = param->device_properties.channel_mapping[0];
+                            }
+                        }
+                        ret = mcs_get_snd_device_name(param->graph_key_vector.kvp[i].value,
+                                                       ctxt->snd_device_name, dev_config.channels, ch_mask);
+                        if (ret) {
+                            AR_LOG_ERR(LOG_TAG, "error in getting snd device name");
+                            return AR_EFAILED;
+                        }
+                        device_id = param->graph_key_vector.kvp[i].value;
+                    }
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, " current state is not proper");
+                ret = -EINVAL;
+                return ret;
+            }
+            if (set_device_media_config(mcs_info_2[handle_index].mixer, dev_config.channels, dev_config.sample_rate,
+                                               dev_config.bit_width, ctxt->intf_name)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set device media config\n");
+                return AR_EFAILED;
+            }
+
+          /* set audio interface metadata mixer control backend_conf.xml*/
+            if (set_audio_intf_metadata(mcs_info_2[handle_index].mixer, ctxt->intf_name, ctxt->dkv, CAPTURE,
+                                               dev_config.sample_rate, dev_config.bit_width, PCM_RECORD)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set device metadata\n");
+                return AR_EFAILED;
+            }
+
+            if (set_metadata(mcs_info_2[handle_index].mixer, ctxt->device, device_id, PCM_RECORD,
+                                                 STREAM_PCM, NULL, param, MCS_CMD_REC_2)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to set pcm metadata\n");
+                return AR_EFAILED;
+            }
+
+            /*set param_payload/tagdata */
+            if (param->tag_data != NULL) {
+                if (set_tagdata(ctxt->device, param->tag_data, param->tag_data_size, handle_index)) {
+                    AR_LOG_INFO(LOG_TAG, "Failed to set tagdata\n");
+                }
+            }
+
+            if (configure_mfc(mcs_info_2[handle_index].mixer, ctxt->device, ctxt->intf_name, TAG_STREAM_MFC,
+                                    STREAM_PCM, stream_config.sample_rate,
+                                    stream_config.channels, stream_config.bit_width)) {
+                AR_LOG_INFO(LOG_TAG, "Failed to configure stream mfc\n");
+            }
+
+            if (connect_audio_intf_to_stream(mcs_info_2[handle_index].mixer, ctxt->device,
+                                       ctxt->intf_name, STREAM_PCM, true)) {
+                AR_LOG_ERR(LOG_TAG, "Failed to connect pcm to audio interface\n");
+                return AR_EFAILED;
+            }
+            ret = mcs_record_2_prepare(ctxt, handle_index);
+            if (ret == 0) {
+                ctxt->cur_state = MCS_STATE_RUNNING;
+                ret = ar_osal_thread_create(&mcs_info_2[handle_index].rec_ctxt->tid,
+                                              &mcs_info_2[handle_index].rec_ctxt->tattr,
+                                              mcs_record_2_sample, (void *)ctxt);
+                if (ret != 0) {
+                    ctxt->cur_state = MCS_STATE_IDLE;
+                    AR_LOG_ERR(LOG_TAG, "Unable to create thread for record");
+                }
+            }
+            else {
+                AR_LOG_ERR(LOG_TAG, "Record Start failed\n");
+            }
+            break;
+
+        case MCS_STOP:
+            AR_LOG_INFO(LOG_TAG, "MCS Record Stop");
+            if (ctxt->cur_state != MCS_STATE_IDLE) {
+                AR_LOG_INFO(LOG_TAG, "%s:%d", __func__, __LINE__);
+                ctxt->cur_state = MCS_STATE_STOPPING;
+                ret = mcs_record_2_close(ctxt, handle_index);
+                ret = ar_osal_thread_join_destroy(mcs_info_2[handle_index].rec_ctxt->tid);
+                ctxt->cur_state = MCS_STATE_IDLE;
+                AR_LOG_INFO(LOG_TAG, "%s:%d Record stopped", __func__, __LINE__);
+                return ret;
+            }
+            break;
+        default:
+            AR_LOG_ERR(LOG_TAG, "Invalid command");
+            ret = AR_EFAILED;
+            break;
+    }
+    AR_LOG_VERBOSE(LOG_TAG, "exit");
+    return ret;
+}
+
 int32_t mcs_stream_cmd(uint32_t cmd, uint8_t *cmd_buf,
-                     uint32_t cmd_buf_size, uint8_t*rsp_buf,
+                     uint32_t cmd_buf_size, uint8_t *rsp_buf,
                      uint32_t rsp_buf_size, uint32_t *rsp_buf_bytes_filled)
 {
     AR_LOG_INFO(LOG_TAG, "Enter %x cmd", cmd);
-    int ret = 0;
-    mcs_play_rec_t *pdata;
+
+    int ret = 0, ret_rx = 0, i, j;
+    int32_t handle_index = 0, index;
+    mcs_play_rec_t* pdata;
+    mcs_multi_play_rec_t* pdata_2;
+    mcs_play_2_ctxt* play_2_ctxt;
+    mcs_rec_2_ctxt* rec_2_ctxt;
+    int32_t* session_handle_map = NULL;
+    mcs_session_handles_t* mcs_session_handle = NULL;
+    mcs_multi_play_rec_handle_list_t* mcs_multi_session_handle = NULL;
+    int32_t rx_dev_counter = -1;
+    int32_t tx_dev_counter = -1;
+
     ar_osal_mutex_lock(mcs_info->lock);
 
-    switch(cmd) {
+    /*cmd_buf expect to be NULL in MCS_CMD_STOP case*/
+    if (cmd_buf == NULL && cmd != MCS_CMD_STOP) {
+        AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+        ret = AR_EBADPARAM;
+        goto unlock_main_lock;
+    }
+
+    switch (cmd) {
         case MCS_CMD_PLAY:
-            AR_LOG_INFO(LOG_TAG, "MCS_CMD_PLAY");
-            ret = process_playback_request(MCS_START, mcs_info->pb_ctxt,
+            AR_LOG_INFO (LOG_TAG, "MCS_CMD_PLAY");
+            ret = process_playback_request (MCS_START, mcs_info->pb_ctxt,
                                     (mcs_play_t *) cmd_buf);
             break;
+
+        case MCS_CMD_PLAY_2:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_PLAY_2");
+
+            if (rsp_buf == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                ret = AR_EBADPARAM;
+                goto unlock_main_lock;
+            }
+
+            mcs_session_handle = (mcs_session_handles_t*)rsp_buf;
+
+            handle_index = get_available_mcs_info_2_struct_pointer();
+
+            if (handle_index < 0) {
+                ret = -AR_ENOMEMORY;
+                goto unlock_main_lock;
+            }
+
+            play_2_ctxt = calloc(1, sizeof(mcs_play_2_ctxt));
+
+            if (play_2_ctxt == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                mcs_info_2[handle_index].handle = 0;
+                ret = -AR_ENOMEMORY;
+                goto unlock_main_lock;
+            }
+
+            ar_osal_thread_attr_init (&play_2_ctxt->tattr);
+            play_2_ctxt->tid = NULL;
+
+            ar_osal_mutex_lock (mcs_info_2[handle_index].lock);
+
+            play_2_ctxt->cur_state = MCS_STATE_IDLE;
+            mcs_info_2[handle_index].pb_ctxt = play_2_ctxt;
+            rx_dev_counter++; /*It represents index for FE RX_device*/
+
+            ret = process_playback_2_request (MCS_START, mcs_info_2[handle_index].pb_ctxt,
+                                    (mcs_play_2_t*) cmd_buf, handle_index, rx_dev_counter);
+
+            AR_LOG_DEBUG(LOG_TAG, "after process_playback_2_request: ret value %d", ret);
+
+            if (ret != 0) {
+                free(mcs_info_2[handle_index].pb_ctxt);
+                mcs_info_2[handle_index].pb_ctxt = NULL;
+                mcs_info_2[handle_index].handle = 0;
+                ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+                goto unlock_main_lock;
+            }
+
+            mcs_session_handle->handles[0] = handle_index; /*MCS_CMD_PLAY_2 will always have one handle only*/
+
+            ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+            AR_LOG_DEBUG(LOG_TAG, "unlocked mcs_info_2 mutex");
+            break;
+
         case MCS_CMD_REC:
             AR_LOG_INFO(LOG_TAG, "MCS_CMD_REC");
             ret = process_record_request(MCS_START, mcs_info->rec_ctxt,
                                     (struct mcs_record_t*) cmd_buf);
             break;
-        case MCS_CMD_PLAY_REC:
+
+        case MCS_CMD_REC_2:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_REC 2");
+
+            if (rsp_buf == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                ret = AR_EBADPARAM;
+                goto unlock_main_lock;
+            }
+
+            mcs_session_handle = (mcs_session_handles_t*) rsp_buf;
+
+            handle_index = get_available_mcs_info_2_struct_pointer();
+
+            if (handle_index < 0) {
+                ret = -AR_ENOMEMORY;
+                goto unlock_main_lock;
+            }
+
+            rec_2_ctxt = calloc(1, sizeof(mcs_rec_2_ctxt));
+
+            if (rec_2_ctxt == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                mcs_info_2[handle_index].handle = 0;
+                ret = -AR_ENOMEMORY;
+                goto unlock_main_lock;
+            }
+
+            ar_osal_thread_attr_init (&rec_2_ctxt->tattr);
+            rec_2_ctxt->tid = NULL;
+
+            ar_osal_mutex_lock(mcs_info_2[handle_index].lock);
+
+            rec_2_ctxt->cur_state = MCS_STATE_IDLE;
+            mcs_info_2[handle_index].rec_ctxt = rec_2_ctxt;
+            tx_dev_counter++; /*It represents index for FE TX_device*/
+
+            ret = process_record_2_request(MCS_START, mcs_info_2[handle_index].rec_ctxt,
+                (mcs_record_2_t*)cmd_buf, handle_index, tx_dev_counter);
+
+            if (ret != 0) {
+                free(mcs_info_2[handle_index].rec_ctxt);
+                mcs_info_2[handle_index].rec_ctxt = NULL;
+                mcs_info_2[handle_index].handle = 0;
+                ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+                goto unlock_main_lock;
+            }
+
+            mcs_session_handle->handles[0] = handle_index;
+
+            ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+
+            break;
+
+         case MCS_CMD_PLAY_REC:
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_PLAY_REC");
             pdata = (struct mcs_play_rec_t *)cmd_buf;
             ret = process_playback_request(MCS_START, mcs_info->pb_ctxt,
                                             &pdata->playback_session);
@@ -1602,6 +2789,196 @@ int32_t mcs_stream_cmd(uint32_t cmd, uint8_t *cmd_buf,
                 }
             }
             break;
+
+        case MCS_CMD_MULTI_PLAY_REC:
+
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_MULTI_PLAY_REC");
+            pdata_2 = (mcs_multi_play_rec_t *) cmd_buf;
+            mcs_multi_session_handle = (mcs_multi_play_rec_handle_list_t*) rsp_buf;
+
+            if (pdata_2 == NULL || mcs_multi_session_handle == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                ret = AR_EBADPARAM;
+                goto unlock_main_lock;
+            }
+            /*Each session can have atmost two handles i.e. playback and record
+             *Store information which handle belongs to which session*/
+            session_handle_map = calloc(2 * pdata_2->num_sessions, sizeof(int32_t));
+
+            if (session_handle_map == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                ret = -AR_ENOMEMORY;
+                goto unlock_main_lock;
+            }
+
+            for (i = 0; i < pdata_2->num_sessions; i++) {
+
+                AR_LOG_DEBUG(LOG_TAG, "session num: %d", i);
+
+                if (pdata_2->sessions[i].record) {
+                    AR_LOG_DEBUG (LOG_TAG, "Received Record session");
+
+                    handle_index = get_available_mcs_info_2_struct_pointer();
+
+                    if (handle_index < 0) {
+                        ret = -AR_ENOMEMORY;
+                        goto mem_err;
+                    }
+
+                    index = 2 * i + 1; /*odd indexes are fixed to store record handles*/
+                    session_handle_map[index] = handle_index;
+
+                    rec_2_ctxt = calloc(1, sizeof(struct mcs_rec_2_ctxt));
+                    if (rec_2_ctxt == NULL) {
+                        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                        ret = -AR_ENOMEMORY;
+                        goto mem_err;
+                    }
+
+                    ar_osal_thread_attr_init (&rec_2_ctxt->tattr);
+                    rec_2_ctxt->tid = NULL;
+
+                    ar_osal_mutex_lock (mcs_info_2[handle_index].lock);
+
+                    rec_2_ctxt->cur_state = MCS_STATE_IDLE;
+                    mcs_info_2[handle_index].rec_ctxt = rec_2_ctxt;
+                    tx_dev_counter++; /*It represents index for FE TX_device*/
+
+                    ret = process_record_2_request(MCS_START, mcs_info_2[handle_index].rec_ctxt,
+                        pdata_2->sessions[i].record, handle_index, tx_dev_counter);
+
+                    if (ret != 0) {
+                        goto mem_err;
+                    }
+
+                    mcs_multi_session_handle->handles[i].record_handle = handle_index;
+
+                    ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+
+                }
+
+                if (pdata_2->sessions[i].playback) {
+
+                    AR_LOG_DEBUG (LOG_TAG, "Received Playback session");
+
+                    handle_index = get_available_mcs_info_2_struct_pointer();
+                    if (handle_index < 0) {
+                        ret = -AR_ENOMEMORY;
+                        ret_rx = ret;
+                        goto mem_err;
+                    }
+
+                    index = 2 * i; /*even indexes are fixed to store playback handles*/
+                    session_handle_map[index] = handle_index;
+
+                    play_2_ctxt = calloc(1, sizeof(struct mcs_play_2_ctxt));
+
+                    if (play_2_ctxt == NULL) {
+                        AR_LOG_ERR(LOG_TAG, "%s: memory allocation failed.", __func__);
+                        mcs_info_2[handle_index].handle = 0;
+                        ret = -AR_ENOMEMORY;
+                        ret_rx = ret;
+                        goto mem_err;
+                    }
+
+                    ar_osal_thread_attr_init(&play_2_ctxt->tattr);
+                    play_2_ctxt->tid = NULL;
+
+                    ar_osal_mutex_lock(mcs_info_2[handle_index].lock);
+
+                    play_2_ctxt->cur_state = MCS_STATE_IDLE;
+
+                    mcs_info_2[handle_index].pb_ctxt = play_2_ctxt;
+                    rx_dev_counter++; /*It represents index for FE RX_device*/
+
+                    ret = process_playback_2_request (MCS_START, mcs_info_2[handle_index].pb_ctxt,
+                        pdata_2->sessions[i].playback, handle_index, rx_dev_counter);
+
+                    if (ret != 0) {
+                        ret_rx = ret;
+                        goto mem_err;
+                    }
+
+                    mcs_multi_session_handle->handles[i].playback_handle = handle_index;
+
+                    ar_osal_mutex_unlock(mcs_info_2[handle_index].lock);
+                }
+            }
+
+            mem_err:
+                if (ret != 0) {
+                    ar_osal_mutex_lock(general_lock);
+
+                    /*Stop all currently running playback/record sessions*/
+                    for (j = 0; j <= i; j++) {
+                        if (pdata_2->sessions[j].playback) {
+                            index = 2 * j; /*Even index has playback handle info*/
+                            handle_index = session_handle_map[index];
+
+                            /*Check to avoid that case when session got failed due to unavailable handle*/
+                            if (handle_index > 0) {
+                                /**Each Session can have atmost two handles playback/record.
+                                  *Case1: (j != i) stop all sessions before current failed session.
+                                  *Case2: In the last Session, if record got failed and playback ran fine,
+                                           *Then stop that playback as well*/
+
+                                if (j != i || ret_rx == 0) {
+                                    process_playback_2_request(MCS_STOP, mcs_info_2[handle_index].pb_ctxt,
+                                        pdata_2->sessions[j].playback, handle_index, rx_dev_counter);
+                                }
+
+                                mcs_info_2[handle_index].handle = 0;
+
+                                if (mcs_info_2[handle_index].pb_ctxt) {
+                                    free(mcs_info_2[handle_index].pb_ctxt);
+                                    mcs_info_2[handle_index].pb_ctxt = NULL;
+                                    if (j == i) {
+                                        ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+                                    }
+                                }
+
+                            }
+                        }
+                        if (pdata_2->sessions[j].record) {
+                            index = 2 * j + 1; /*Odd index has record handle info*/
+                            handle_index = session_handle_map[index];
+
+                            /*Check to avoid that case when session got failed due to unavailable handle*/
+                            if (handle_index > 0) {
+
+                                /**Each Session can have atmost two handles playback/record.
+                                  *Sequence is first playback will run and then record will be started.
+                                  *If last session failed due to playback, then record has not started yet.
+                                  *If last session failed due to record, then nothing to stop*/
+
+                                if (j < i) {
+                                    process_record_2_request(MCS_STOP, mcs_info_2[handle_index].rec_ctxt,
+                                    pdata_2->sessions[j].record, handle_index, tx_dev_counter);
+                                }
+
+                                mcs_info_2[handle_index].handle = 0;
+
+                                if (mcs_info_2[handle_index].rec_ctxt) {
+                                    free (mcs_info_2[handle_index].rec_ctxt);
+                                    mcs_info_2[handle_index].rec_ctxt = NULL;
+                                    if (j == i) {
+                                        ar_osal_mutex_unlock (mcs_info_2[handle_index].lock);
+                                    }
+                                }
+
+                            }
+                        }
+                    }
+                    ar_osal_mutex_unlock (general_lock);
+                }
+
+            free_session_handle_map:
+                if (session_handle_map) {
+                    free (session_handle_map);
+                    session_handle_map = NULL;
+                }
+            break;
+
         case MCS_CMD_STOP:
             AR_LOG_INFO(LOG_TAG, "MCS_CMD_STOP");
             ret = process_playback_request(MCS_STOP, mcs_info->pb_ctxt,
@@ -1611,15 +2988,58 @@ int32_t mcs_stream_cmd(uint32_t cmd, uint8_t *cmd_buf,
                                                 NULL);
             break;
 
+        case MCS_CMD_STOP_2:
+
+            AR_LOG_INFO(LOG_TAG, "MCS_CMD_2_STOP");
+            mcs_session_handle = (mcs_session_handles_t*) cmd_buf;
+
+            if (mcs_session_handle == NULL) {
+                AR_LOG_ERR(LOG_TAG, "%s:%d null pointer", __func__, __LINE__);
+                ret = AR_EBADPARAM;
+                goto unlock_main_lock;
+            }
+            ar_osal_mutex_lock(general_lock);
+
+            AR_LOG_INFO(LOG_TAG, "Num Handles : %d", mcs_session_handle->num_handles);
+
+            for (j = 0; j < mcs_session_handle->num_handles; j++) {
+
+                AR_LOG_INFO(LOG_TAG, "Stop Session : %d", j);
+
+                handle_index = mcs_session_handle->handles[j];
+                if (mcs_info_2[handle_index].pb_ctxt) {
+                    ret = process_playback_2_request(MCS_STOP, mcs_info_2[handle_index].pb_ctxt,
+                        NULL, handle_index, rx_dev_counter);
+                    free(mcs_info_2[handle_index].pb_ctxt);
+                    mcs_info_2[handle_index].pb_ctxt = NULL;
+                }
+
+                if (mcs_info_2[handle_index].rec_ctxt) {
+                    ret = process_record_2_request(MCS_STOP, mcs_info_2[handle_index].rec_ctxt,
+                        NULL, handle_index, tx_dev_counter);
+                    free(mcs_info_2[handle_index].rec_ctxt);
+                    mcs_info_2[handle_index].rec_ctxt = NULL;
+                }
+
+                mcs_info_2[handle_index].handle = 0;
+            }
+            ar_osal_mutex_unlock(general_lock);
+
+            break;
+
         default:
             AR_LOG_ERR(LOG_TAG, "%s: invalid command ID from ATS: 0x%x\n",
                                                             __func__, cmd);
             ret = AR_EFAILED;
             break;
     }
-    ar_osal_mutex_unlock(mcs_info->lock);
-    AR_LOG_INFO(LOG_TAG, "exit");
-    return ret;
+
+    unlock_main_lock:
+        ar_osal_mutex_unlock(mcs_info->lock);
+        AR_LOG_DEBUG(LOG_TAG, "unlocked mcs_info lock");
+        AR_LOG_INFO(LOG_TAG, "Main Exit, return value : %d", ret);
+        return ret;
+
 }
 
 int32_t mcs_init(void)
@@ -1637,6 +3057,7 @@ int32_t mcs_init(void)
     char file_name_extn[XML_PATH_EXTN_MAX_SIZE] = {0};
     char file_name_extn_wo_variant[XML_PATH_EXTN_MAX_SIZE] = {0};
     int snd_card;
+    int i;
     struct audio_mixer* tmp_mixer = NULL;
 
     bool enable_mcs = property_get_bool("persist.vendor.audio.enablemcs", false);
@@ -1678,8 +3099,9 @@ int32_t mcs_init(void)
                     strstr(snd_card_name, "monaco") ||
                     strstr(snd_card_name, "canoe") ||
                     strstr(snd_card_name, "vienna") ||
-                    strstr(snd_card_name, "sun") ||
-                    strstr(snd_card_name, "kera")) {
+                    strstr(snd_card_name, "sun-") ||
+                    strstr(snd_card_name, "kera") ||
+                    strstr(snd_card_name, "alor")) {
                     AR_LOG_VERBOSE(LOG_TAG, "Found Codec sound card");
                     snd_card_found = true;
                     audio_mixer = tmp_mixer;
@@ -1804,6 +3226,16 @@ int32_t mcs_init(void)
         }
     }
     ar_osal_mutex_create(&mcs_info->lock);
+    ar_osal_mutex_create(&general_lock);
+
+    /*Initializing all sessions*/
+    for (i = 0 ; i < MAX_SESSIONS; i++)
+    {
+       mcs_info_2[i].handle = 0;
+       mcs_info_2[i].mixer = mcs_info->mixer;
+       mcs_info_2[i].audio_route  = mcs_info->audio_route;
+       ar_osal_mutex_create(&mcs_info_2[i].lock);
+    }
 
     ar_osal_thread_attr_init(&mcs_info->pb_ctxt->tattr);
 
@@ -1862,7 +3294,7 @@ err_mcs:
 
 int32_t ats_mcs_deinit(void)
 {
-    int ret = 0;
+    int ret = 0, i;
 
     AR_LOG_INFO(LOG_TAG, "Enter");
 
@@ -1889,13 +3321,59 @@ int32_t ats_mcs_deinit(void)
         mcs_info->pb_ctxt = NULL;
     }
 
+    ar_osal_mutex_destroy(general_lock);
+
+    for (i = 0; i < MAX_SESSIONS; i++)
+    {
+        mcs_info_2[i].handle = 0;
+        if (mcs_info_2[i].pb_ctxt) {
+            free(mcs_info_2[i].pb_ctxt);
+            mcs_info_2[i].pb_ctxt = NULL;
+        }
+
+        if (mcs_info_2[i].rec_ctxt) {
+            free(mcs_info_2[i].rec_ctxt);
+            mcs_info_2[i].rec_ctxt = NULL;
+        }
+        ar_osal_mutex_destroy (mcs_info_2[i].lock);
+    }
+
     if(!list_empty(&mcs_info->devs_list)) {
-        struct listnode *pv_pair_node, *temp;
-        struct mcs_dev_def *pv_pair;
-        list_for_each_safe(pv_pair_node, temp, &mcs_info->devs_list) {
-            pv_pair = node_to_item(pv_pair_node, struct mcs_dev_def, list_node);
-            list_remove(pv_pair_node);
-            free(pv_pair);
+        struct listnode *dev_node, *usecase_node, *ckv_node, *temp, *temp2, *temp3;
+        struct mcs_dev_def *dev_item = NULL;
+        struct usecase_def *usecase_item = NULL;
+        struct mcs_cal_key *ckv_item = NULL;
+
+        list_for_each_safe(dev_node, temp, &mcs_info->devs_list) {
+            dev_item = node_to_item(dev_node, struct mcs_dev_def, list_node);
+
+            if (dev_item) {
+                if (!list_empty(&dev_item->usecase_list)) {
+                    list_for_each_safe(usecase_node, temp2, &dev_item->usecase_list) {
+                        usecase_item = node_to_item(usecase_node, struct usecase_def, list_node);
+
+                        if (usecase_item) {
+                            if (!list_empty(&usecase_item->ckv_list)) {
+                                list_for_each_safe(ckv_node, temp3, &usecase_item->ckv_list) {
+                                    ckv_item = node_to_item(ckv_node, struct mcs_cal_key, list_node);
+
+                                    if (ckv_item) {
+                                        list_remove(ckv_node);
+                                        free(ckv_item);
+                                        ckv_item = NULL;
+                                    }
+                                }
+                            }
+                        }
+                        list_remove(usecase_node);
+                        free(usecase_item);
+                        usecase_item = NULL;
+                    }
+                }
+            }
+            list_remove(dev_node);
+            free(dev_item);
+            dev_item = NULL;
         }
     }
 
@@ -1948,34 +3426,185 @@ static int32_t convert_char_to_hex(char* num)
     return (int32_t) hexNum;
 }
 
-static void process_device_data(struct platform_xml_data *data,const XML_Char **attr)
+static void remove_spaces_from_string(char* str)
 {
-    struct mcs_dev_def *item = NULL;
+    int i = 0, j = 0;
 
-    if (strcmp(attr[0], "key_value") != 0) {
-        AR_LOG_ERR(LOG_TAG,"'key_value' not found");
-        goto done;
+    if (str == NULL)
+        return;
+
+    while (str[i] != '\0')
+    {
+        if (str[i] != ' ' && str[i] != '\n')
+            str[j++] = str[i];
+        i++;
+    }
+    str[j] = '\0';
+}
+
+static void process_device_data(struct platform_xml_data *data,const XML_Char *tag_name)
+{
+    struct mcs_dev_def *dev_node = NULL;
+
+    if (!(data && tag_name))
+        return;
+
+    if (data->offs <= 0)
+        return;
+    data->data_buf[data->offs] = '\0';
+
+    if (data->tag == TAG_DEVICE) {
+        remove_spaces_from_string(data->data_buf);
+        dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+
+        if (dev_node) {
+            if (!strcmp(tag_name, "id")) {
+                dev_node->key_value = convert_char_to_hex(data->data_buf);
+            } else if (!strcmp(tag_name, "back_end_name")) {
+                strlcpy(dev_node->back_end_name, data->data_buf, sizeof(dev_node->back_end_name));
+            } else if (!strcmp(tag_name, "snd_device_name")) {
+                strlcpy(dev_node->snd_device_name, data->data_buf, sizeof(dev_node->snd_device_name));
+            }
+        }
     }
 
-    if (strcmp(attr[2], "snd_device_name") != 0) {
-        AR_LOG_ERR(LOG_TAG,"'snd_device_name' not found");
-        goto done;
-    }
+    return;
+}
 
-    if (strcmp(attr[4], "back_end_name") != 0) {
-        AR_LOG_ERR(LOG_TAG,"'back_end_name' not found");
-        goto done;
-    }
+static void configure_device_list()
+{
+    struct mcs_dev_def *dev_item = NULL;
 
-    item = calloc(1, sizeof(struct mcs_dev_def));
-    if (!item) {
+    dev_item = calloc(1, sizeof(struct mcs_dev_def));
+
+    if (!dev_item) {
         AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
         return;
     }
-    item->key_value = convert_char_to_hex(attr[1]);
-    strlcpy(item->snd_device_name, attr[3], strlen(attr[3])+1);
-    strlcpy(item->back_end_name, attr[5], strlen(attr[5])+1);
-    list_add_tail(&mcs_info->devs_list, &item->list_node);
+
+    list_init(&dev_item->usecase_list);
+
+    list_add_tail(&mcs_info->devs_list, &dev_item->list_node);
+}
+
+static void configure_usecase_list()
+{
+    struct mcs_dev_def *dev_node = NULL;
+    struct usecase_def *usecase_item = NULL;
+
+    /*fetch the last device node*/
+    dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+    if (dev_node) {
+        usecase_item = calloc(1, sizeof(struct usecase_def));
+        if (!usecase_item) {
+            AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
+            return;
+        }
+        list_init(&usecase_item->ckv_list);
+        list_add_tail(&dev_node->usecase_list, &usecase_item->list_node);
+    }
+
+    return;
+}
+
+static void process_usecase_data(struct platform_xml_data *data,const XML_Char *tag_name)
+{
+    struct mcs_dev_def *dev_node = NULL;
+    struct usecase_def *usecase_node = NULL;
+
+    if (!(data && tag_name))
+        return;
+
+    if (data->offs <= 0)
+        return;
+
+    data->data_buf[data->offs] = '\0';
+
+    if (data->tag == TAG_USECASE) {
+        remove_spaces_from_string(data->data_buf);
+        /*fetch the last device node*/
+        dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+        if (dev_node) {
+            /*fetch the last usecase node*/
+            usecase_node = node_to_item(list_tail(&dev_node->usecase_list), struct usecase_def, list_node);
+            if (usecase_node) {
+                if (!strcmp(tag_name, "type")) {
+                    usecase_node->stream_type =  convert_char_to_hex(data->data_buf);
+                }
+            }
+        }
+    }
+
+    return;
+}
+
+static void process_cal_data(struct platform_xml_data *data, const XML_Char **attr, const XML_Char *tag_name)
+{
+    struct mcs_dev_def *dev_node = NULL;
+    struct usecase_def *usecase_node = NULL;
+    struct mcs_cal_key *ckv_item = NULL, *ckv_node = NULL;
+    struct listnode *pv_pair_node = NULL, *temp = NULL;
+    int index;
+
+    if (!(data && tag_name && attr))
+        return;
+
+    if (data->offs <= 0)
+        return;
+
+    data->data_buf[data->offs] = '\0';
+
+    if (data->tag == TAG_USECASE) {
+        if (!strcmp(tag_name, "ckv")) {
+            if (strcmp(attr[0], "key") != 0 && strcmp(attr[2], "value") != 0) {
+                AR_LOG_ERR(LOG_TAG,"'key_value' not found");
+                goto done;
+            }
+            remove_spaces_from_string(data->data_buf);
+            /*fetch the last device node*/
+            dev_node = node_to_item(list_tail(&mcs_info->devs_list), struct mcs_dev_def, list_node);
+            if (dev_node) {
+                /*fetch the last usecase node*/
+                usecase_node = node_to_item(list_tail(&dev_node->usecase_list), struct usecase_def, list_node);
+                if (usecase_node) {
+                    /*Add the default ckv's to the list*/
+                    for (index = 0 ; index < sizeof(default_ckv_list)/sizeof(default_ckv_list[0]) ; index++) {
+                        ckv_item = calloc(1, sizeof(struct mcs_cal_key));
+                        if (!ckv_item) {
+                            AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
+                            return;
+                        }
+                        ckv_item->ckv.key = default_ckv_list[index].key;
+                        ckv_item->ckv.value = default_ckv_list[index].value;
+                        list_add_tail(&usecase_node->ckv_list, &ckv_item->list_node);
+                    }
+
+                    /*Add xml ckv only if its not found in default ckv list,
+                      else update the value if its not same*/
+                    list_for_each_safe(pv_pair_node, temp, &usecase_node->ckv_list) {
+                        ckv_node = node_to_item(pv_pair_node, struct mcs_cal_key, list_node);
+                        if (ckv_node) {
+                            if (ckv_node->ckv.key == convert_char_to_hex(attr[1])) {
+                                if (ckv_node->ckv.value != convert_char_to_hex(attr[3])) {
+                                    ckv_node->ckv.value = convert_char_to_hex(attr[3]);
+                                }
+                                goto done;
+                            }
+                        }
+                    }
+
+                    ckv_item = calloc(1, sizeof(struct mcs_cal_key));
+                    if (!ckv_item) {
+                        AR_LOG_ERR(LOG_TAG, "Unable to allocate memory");
+                        return;
+                    }
+                    ckv_item->ckv.key = convert_char_to_hex(attr[1]);
+                    ckv_item->ckv.value = convert_char_to_hex(attr[3]);
+                    list_add_tail(&usecase_node->ckv_list, &ckv_item->list_node);
+                }
+            }
+        }
+    }
 done:
     return;
 }
@@ -1985,11 +3614,23 @@ static void start_tag(void *userdata, const XML_Char *tag_name,
 {
     struct platform_xml_data *data = ( struct platform_xml_data *)userdata;
 
+    if (!(data && tag_name && attr)) {
+        AR_LOG_ERR(LOG_TAG,"Invalid data or tag name");
+        return;
+    }
+
     AR_LOG_DEBUG(LOG_TAG,"start_tag: %s", tag_name);
     if (!strcmp(tag_name, "mcs_defs")) {
+        data->tag = TAG_ROOT;
         return;
     } else if (!strcmp(tag_name, "device")) {
-        process_device_data(data, attr);
+        data->tag = TAG_DEVICE;
+        configure_device_list();
+    } else if (!strcmp(tag_name, "usecase")) {
+        data->tag = TAG_USECASE;
+        configure_usecase_list();
+    } else if (!strcmp(tag_name, "ckv")) {
+        process_cal_data(data, attr, tag_name);
     } else {
         AR_LOG_INFO(LOG_TAG,"No matching Tag found");
     }
@@ -1999,8 +3640,21 @@ static void end_tag(void *userdata, const XML_Char *tag_name)
 {
     struct platform_xml_data *data = ( struct platform_xml_data *)userdata;
 
+    if (!(data && tag_name)) {
+        AR_LOG_ERR(LOG_TAG,"Invalid data or tag name");
+        return;
+    }
+
     AR_LOG_DEBUG(LOG_TAG,"end_tag: %s", tag_name);
-    if (!strcmp(tag_name, "device")) {
+    process_device_data(data, tag_name);
+    process_usecase_data(data, tag_name);
+
+    /*re-setting the data buf*/
+    data->offs = 0;
+    data->data_buf[data->offs] = '\0';
+
+    if (!strcmp(tag_name, "usecase")) {
+        data->tag = TAG_DEVICE;
         return;
     }
 }
@@ -2008,6 +3662,11 @@ static void end_tag(void *userdata, const XML_Char *tag_name)
 static void handle_data(void *userdata, const char *s, int len)
 {
     struct platform_xml_data *data = (struct platform_xml_data *)userdata;
+
+    if (!(data && s)) {
+        AR_LOG_ERR(LOG_TAG,"Invalid data or string");
+        return;
+    }
 
     if (len + data->offs >= sizeof(data->data_buf) ) {
        data->offs += len;
@@ -2076,15 +3735,43 @@ static int parse_and_update_audio_defs(char* adev_info_xml_file)
     }
 
 freeParser:
-    if(ret != 0)
-    {
+    if(ret != 0) {
         if(!list_empty(&mcs_info->devs_list)) {
-            struct listnode *pv_pair_node, *temp;
-            struct mcs_dev_def *pv_pair;
-            list_for_each_safe(pv_pair_node, temp, &mcs_info->devs_list) {
-                pv_pair = node_to_item(pv_pair_node, struct mcs_dev_def, list_node);
-                list_remove(pv_pair_node);
-                free(pv_pair);
+            struct listnode *dev_node, *usecase_node, *ckv_node, *temp, *temp2, *temp3;
+            struct mcs_dev_def *dev_item = NULL;
+            struct usecase_def *usecase_item = NULL;
+            struct mcs_cal_key *ckv_item = NULL;
+
+            list_for_each_safe(dev_node, temp, &mcs_info->devs_list) {
+                dev_item = node_to_item(dev_node, struct mcs_dev_def, list_node);
+
+                if (dev_item) {
+                    if (!list_empty(&dev_item->usecase_list)) {
+                        list_for_each_safe(usecase_node, temp2, &dev_item->usecase_list) {
+                            usecase_item = node_to_item(usecase_node, struct usecase_def, list_node);
+
+                            if (usecase_item) {
+                                if (!list_empty(&usecase_item->ckv_list)) {
+                                    list_for_each_safe(ckv_node, temp3, &usecase_item->ckv_list) {
+                                        ckv_item = node_to_item(ckv_node, struct mcs_cal_key, list_node);
+
+                                        if (ckv_item) {
+                                            list_remove(ckv_node);
+                                            free(ckv_item);
+                                            ckv_item = NULL;
+                                        }
+                                    }
+                                    list_remove(usecase_node);
+                                    free(usecase_item);
+                                    usecase_item = NULL;
+                                }
+                            }
+                        }
+                    }
+                }
+                list_remove(dev_node);
+                free(dev_item);
+                dev_item = NULL;
             }
         }
     }
