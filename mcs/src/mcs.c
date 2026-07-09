@@ -3206,6 +3206,7 @@ int32_t mcs_init(void)
                     strstr(snd_card_name, "sun-") ||
                     strstr(snd_card_name, "art") ||
                     strstr(snd_card_name, "pebble") ||
+                    strstr(snd_card_name, "coast") ||
                     strstr(snd_card_name, "chora") ||
                     strstr(snd_card_name, "hamoa") ||
                     strstr(snd_card_name, "hamoa_la")) {
