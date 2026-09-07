@@ -16,6 +16,8 @@ AM_CFLAGS := -I ${top_srcdir}/inc
 AM_CFLAGS += @KVH2XML_CFLAGS@
 endif
 
+AM_CFLAGS += -DLINUX_ENABLED
+
 library_include_HEADERS = $(h_sources)
 library_includedir = $(includedir)/mcs
 
