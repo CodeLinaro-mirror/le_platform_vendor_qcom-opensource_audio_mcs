@@ -18,6 +18,10 @@ endif
 
 AM_CFLAGS += -DLINUX_ENABLED
 
+if HAVE_MIXER_XML_BASE_STRING_NAME
+AM_CFLAGS += -DMIXER_XML_BASE_STRING_NAME=\"@MIXER_XML_BASE_STRING_NAME@\"
+endif
+
 library_include_HEADERS = $(h_sources)
 library_includedir = $(includedir)/mcs
 

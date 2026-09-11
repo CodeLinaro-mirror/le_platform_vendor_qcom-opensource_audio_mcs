@@ -30,7 +30,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
- 
+
 #define LOG_TAG "MCS"
 
 #include <tinyalsa/asoundlib.h>
@@ -77,6 +77,7 @@
 #define AUDIO_INTERFACE_VI_TX "QAIF-QAIF_AUD-TX-1"
 #define PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT 0x08001024
 
+#ifndef MIXER_XML_BASE_STRING_NAME
 #if defined (LINUX_ENABLED)
     #define MIXER_XML_BASE_STRING_NAME "mixer_paths_wsa"
 #elif defined (FEATURE_IPQ_OPENWRT)
@@ -84,6 +85,7 @@
 #else
     #define MIXER_XML_BASE_STRING_NAME "mixer_paths"
 #endif
+#endif /* !MIXER_XML_BASE_STRING_NAME */
 
 #define ID_RIFF 0x46464952
 #define ID_WAVE 0x45564157

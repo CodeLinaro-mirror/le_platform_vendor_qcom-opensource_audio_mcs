@@ -62,5 +62,14 @@ AS_IF([test "x$with_acdbdata" != "xno"], [ACDBDATA_CFLAGS="-I$with_acdbdata"])
 
 AC_SUBST(ACDBDATA_CFLAGS)
 
+AC_ARG_WITH([mixer-xml-base-string-name],
+      AC_HELP_STRING([--with-mixer-xml-base-string-name=NAME],
+         [override MIXER_XML_BASE_STRING_NAME (default is platform-dependent)]),
+      [mixer_xml_base_string_name=$withval], [mixer_xml_base_string_name=])
+
+AM_CONDITIONAL([HAVE_MIXER_XML_BASE_STRING_NAME],
+      [test "x$mixer_xml_base_string_name" != "x"])
+AC_SUBST([MIXER_XML_BASE_STRING_NAME], [$mixer_xml_base_string_name])
+
 AC_CONFIG_FILES([ Makefile mcs.pc ])
 AC_OUTPUT
