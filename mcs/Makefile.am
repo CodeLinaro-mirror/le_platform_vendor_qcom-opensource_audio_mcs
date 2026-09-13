@@ -22,6 +22,10 @@ if HAVE_MIXER_XML_BASE_STRING_NAME
 AM_CFLAGS += -DMIXER_XML_BASE_STRING_NAME=\"@MIXER_XML_BASE_STRING_NAME@\"
 endif
 
+if MCS_DISABLED_BY_DEFAULT
+AM_CFLAGS += -DMCS_ENABLED_BY_DEFAULT=0
+endif
+
 library_include_HEADERS = $(h_sources)
 library_includedir = $(includedir)/mcs
 

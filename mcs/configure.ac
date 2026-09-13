@@ -71,5 +71,13 @@ AM_CONDITIONAL([HAVE_MIXER_XML_BASE_STRING_NAME],
       [test "x$mixer_xml_base_string_name" != "x"])
 AC_SUBST([MIXER_XML_BASE_STRING_NAME], [$mixer_xml_base_string_name])
 
+AC_ARG_WITH([mcs-enabled-by-default],
+      AC_HELP_STRING([--with-mcs-enabled-by-default (default is yes)]),
+      [mcs_enabled_by_default=$withval],
+      [mcs_enabled_by_default=yes])
+
+AM_CONDITIONAL([MCS_DISABLED_BY_DEFAULT],
+      [test "x$mcs_enabled_by_default" = "xno"])
+
 AC_CONFIG_FILES([ Makefile mcs.pc ])
 AC_OUTPUT

@@ -87,6 +87,10 @@
 #endif
 #endif /* !MIXER_XML_BASE_STRING_NAME */
 
+#ifndef MCS_ENABLED_BY_DEFAULT
+#define MCS_ENABLED_BY_DEFAULT 1
+#endif
+
 #define ID_RIFF 0x46464952
 #define ID_WAVE 0x45564157
 #define ID_FMT  0x20746d66
@@ -3172,6 +3176,11 @@ int32_t mcs_init(void)
     int snd_card;
     int i;
     struct audio_mixer* tmp_mixer = NULL;
+
+    if (!property_get_bool("persist.vendor.audio.enablemcs", MCS_ENABLED_BY_DEFAULT)) {
+        AR_LOG_INFO(LOG_TAG, "mcs disabled");
+        return AR_EFAILED;
+    }
 
     do {
         /* Look for only default codec sound card */
