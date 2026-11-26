@@ -244,7 +244,7 @@ mcs_play_t *mcs_play_ptr;
 mcs_record_t *mcs_record_ptr;
 mcs_play_2_t *mcs_play_2_ptr;
 mcs_record_2_t *mcs_record_2_ptr;
-struct audio_mixer *audio_mixer = NULL;
+struct mixer *audio_mixer = NULL;
 char adev_info_xml_file[XML_PATH_MAX_LENGTH] = {0};
 ar_osal_mutex_t general_lock;
 static bool is_native_snd_card = true;
@@ -3175,7 +3175,7 @@ int32_t mcs_init(void)
     char file_name_extn_wo_variant[XML_PATH_EXTN_MAX_SIZE] = {0};
     int snd_card;
     int i;
-    struct audio_mixer* tmp_mixer = NULL;
+    struct mixer* tmp_mixer = NULL;
 
     if (!property_get_bool("persist.vendor.audio.enablemcs", MCS_ENABLED_BY_DEFAULT)) {
         AR_LOG_INFO(LOG_TAG, "mcs disabled");
